@@ -106,6 +106,8 @@ export function apiClientMock(overrides: ApiClientOverrides = {}): Record<string
     bindProjectTestEnv: vi.fn(),
     bindProjectBreedEnvs: vi.fn(),
     bindDraftBreedEnvs: vi.fn(),
+    bindProjectGeneralEnvs: vi.fn(),
+    bindDraftGeneralEnvs: vi.fn(),
     checkProjectTests: vi.fn(),
     validateProjectContract: vi.fn(),
     validateDraftContract: vi.fn(),

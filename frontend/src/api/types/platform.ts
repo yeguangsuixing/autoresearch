@@ -49,12 +49,12 @@ export interface TrainingEnvOverlayInstallResult extends TrainingEnvOverlayResul
 }
 
 /** 训练环境 DTO（不含任何明文凭据） */
-export type EnvKind = 'training' | 'test' | 'breeding'
+export type EnvKind = 'training' | 'test' | 'breeding' | 'general'
 
 export interface TrainingEnv {
   id: number
   name: string
-  /** 环境类型：训练 / 测试 / 繁衍；历史数据缺省视为 training */
+  /** 环境类型：训练 / 测试 / 繁衍 / 通用；历史数据缺省视为 training */
   kind?: EnvKind
   kind_label?: string
   host: string

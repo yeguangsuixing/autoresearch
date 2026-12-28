@@ -18,6 +18,7 @@
             <option value="training">训练环境（跑训练）</option>
             <option value="test">测试环境（跑评估 / 测试集）</option>
             <option value="breeding">繁衍环境（跑数据繁衍）</option>
+            <option value="general">通用环境（项目可多选绑定，协调者可通过它读写文件 / 执行命令）</option>
           </select>
         </label>
         <label>
@@ -239,7 +240,7 @@ import { errText } from '../utils/format'
 
 interface EnvForm {
   name: string
-  kind: 'training' | 'test' | 'breeding'
+  kind: 'training' | 'test' | 'breeding' | 'general'
   host: string
   port: number | string
   username: string
@@ -269,7 +270,7 @@ const props = defineProps<{
   modelValue: boolean
   /** 传入运行的运行环境表示编辑；为空表示新建 */
   env?: TrainingEnv | null
-  /** 新建时预选的环境类型，由父组件按入口（训练 / 测试 / 繁衍）传入 */
+  /** 新建时预选的环境类型，由父组件按入口（训练 / 测试 / 繁衍 / 通用）传入 */
   defaultKind?: EnvKind
 }>()
 
@@ -306,7 +307,7 @@ function emptyForm(kind: EnvKind = 'training'): EnvForm {
 function formFromEnv(e: TrainingEnv): EnvForm {
   return {
     name: e.name || '',
-    kind: (e.kind || 'training') as 'training' | 'test' | 'breeding',
+    kind: (e.kind || 'training') as 'training' | 'test' | 'breeding' | 'general',
     host: e.host || '',
     port: e.port ?? 22,
     username: e.username || '',

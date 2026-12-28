@@ -66,7 +66,7 @@ def _dt(value):
     return local_str(value)
 
 
-ENV_KINDS = {"training": "训练环境", "test": "测试环境", "breeding": "繁衍环境"}
+ENV_KINDS = {"training": "训练环境", "test": "测试环境", "breeding": "繁衍环境", "general": "通用环境"}
 ENV_KIND_DEFAULT = "training"
 
 
@@ -81,12 +81,12 @@ def _validate_kind(value, default: str = ENV_KIND_DEFAULT) -> str:
     if not kind:
         return default
     if kind not in ENV_KINDS:
-        raise HTTPException(status_code=422, detail="环境类型只能是 training / test / breeding")
+        raise HTTPException(status_code=422, detail="环境类型只能是 training / test / breeding / general")
     return kind
 
 
 def ensure_kind(env: TrainingEnv, expected: str) -> None:
-    """绑定校验：项目训练/测试/繁衍槽位只能选对应类型的环境。"""
+    """绑定校验：项目训练/测试/繁衍/通用槽位只能选对应类型的环境。"""
     actual = env_kind(env)
     if actual != expected:
         raise HTTPException(
@@ -377,7 +377,7 @@ def valid_envs_for_owner(db: Session, owner_id: int, raw_ids) -> list[TrainingEn
 def clean_submitted_env_ids(db: Session, user_id: int, raw_ids, expected_kind: str | None = None) -> list[int]:
     """校验并规范用户提交的 env id 列表：类型错误 422，不存在或他人的环境 404；去重并保持提交顺序。
 
-    expected_kind 非空时要求每个环境都是该类型（训练 / 测试 / 繁衍）。
+    expected_kind 非空时要求每个环境都是该类型（训练 / 测试 / 繁衍 / 通用）。
     """
     if not isinstance(raw_ids, (list, tuple)):
         raise HTTPException(status_code=422, detail="env_ids 必须是环境 id 数组")
@@ -546,6 +546,15 @@ def delete_env(db: Session, user: User, env_id: int) -> None:
         ids = normalize_env_ids(draft.breed_env_ids)
         if env.id in ids:
             draft.breed_env_ids = [i for i in ids if i != env.id]
+    # 通用环境同样是多选 JSON 列表：移除该环境 id 并保留其余绑定顺序
+    for project in db.scalars(select(Project).where(Project.general_env_ids.is_not(None))).all():
+        ids = normalize_env_ids(project.general_env_ids)
+        if env.id in ids:
+            project.general_env_ids = [i for i in ids if i != env.id]
+    for draft in db.scalars(select(ConversationDraft).where(ConversationDraft.general_env_ids.is_not(None))).all():
+        ids = normalize_env_ids(draft.general_env_ids)
+        if env.id in ids:
+            draft.general_env_ids = [i for i in ids if i != env.id]
     db.flush()
     db.delete(env)
     db.flush()

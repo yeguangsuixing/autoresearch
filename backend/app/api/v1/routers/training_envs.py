@@ -27,9 +27,14 @@ class BreedingEnvsBody(BaseModel):
     env_ids: list[Any]
 
 
+class GeneralEnvsBody(BaseModel):
+    # 通用环境绑定请求体，结构同 BreedingEnvsBody：每项由服务层严格校验为整数环境 id
+    env_ids: list[Any]
+
+
 class TrainingEnvBody(BaseModel):
     name: str | None = None
-    kind: str | None = None  # training | test | breeding
+    kind: str | None = None  # training | test | breeding | general
     host: str | None = None
     port: int | None = None
     username: str | None = None
@@ -172,6 +177,13 @@ def bind_project_breeding_envs(project_id: int, body: BreedingEnvsBody, user: Us
     return {"ok": True, "breed_env_ids": ids}
 
 
+@router.put("/projects/{project_id}/general-envs")
+def bind_project_general_envs(project_id: int, body: GeneralEnvsBody, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    """绑定/解绑项目通用环境（可多选，env_ids=[] 解绑全部）；返回去重并保持提交顺序的 id 列表。"""
+    ids = proj_svc.set_project_general_envs(db, user, project_id, body.env_ids)
+    return {"ok": True, "general_env_ids": ids}
+
+
 @router.put("/projects/chat-drafts/{draft_id}/training-env")
 def bind_draft_training_env(draft_id: int, body: ProjectTrainingEnvBody, request: Request, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     """在草稿阶段绑定/切换/解绑运行环境（env_id=null 解绑）；返回与 GET 草稿一致的完整 DTO。"""
@@ -207,4 +219,14 @@ def bind_draft_breeding_envs(draft_id: int, body: BreedingEnvsBody, request: Req
     if draft.status != "draft":
         raise HTTPException(status_code=409, detail="草稿已确认或关闭")
     draft = proj_svc.set_draft_breeding_envs(db, user, draft_id, body.env_ids)
+    return _draft_response(db, user, draft, request.app.state.settings)
+
+
+@router.put("/projects/chat-drafts/{draft_id}/general-envs")
+def bind_draft_general_envs(draft_id: int, body: GeneralEnvsBody, request: Request, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    """在草稿阶段绑定/解绑通用环境（可多选，env_ids=[] 解绑全部）；返回与 GET 草稿一致的完整 DTO。"""
+    draft = proj_svc.get_draft_for_user(db, user, draft_id)
+    if draft.status != "draft":
+        raise HTTPException(status_code=409, detail="草稿已确认或关闭")
+    draft = proj_svc.set_draft_general_envs(db, user, draft_id, body.env_ids)
     return _draft_response(db, user, draft, request.app.state.settings)

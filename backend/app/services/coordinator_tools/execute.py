@@ -172,7 +172,20 @@ def execute(db, user, goal_id, name, args, *, instruction="", settings=None, tra
             p = projects.get_owned_project(db, user, goal.project_id)
             v = projects.current_version(db, p)
             if name == "read_project_config":
-                return True, "项目档案", json.dumps(dict(version=v.version, profile=v.info, dataset=v.dataset, tests=v.tests), ensure_ascii=False)
+                general_envs = [
+                    {
+                        "id": e.id,
+                        "name": e.name or "",
+                        "host": e.host or "",
+                        "remote_root": e.remote_root or "",
+                        "reference_dir": e.reference_dir or "",
+                    }
+                    for e in projects.project_general_envs(db, p)
+                ]
+                return True, "项目档案", json.dumps(dict(
+                    version=v.version, profile=v.info, dataset=v.dataset, tests=v.tests,
+                    general_envs=general_envs,
+                ), ensure_ascii=False)
             if args.get("version") != v.version or goal.state in ("已终止", "已达成", "已修订"):
                 raise ValueError("目标已结束或版本已变化，需重新读取项目")
             data = json.loads(str(args.get("payload") or ""))

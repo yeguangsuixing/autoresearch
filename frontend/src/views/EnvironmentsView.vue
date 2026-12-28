@@ -21,7 +21,7 @@
         <div class="env-head">
           <h2>{{ e.name }}</h2>
           <div class="row env-head-actions">
-            <span class="tag gray" data-testid="env-kind">{{ e.kind_label || (e.kind === 'test' ? '测试环境' : e.kind === 'breeding' ? '繁衍环境' : '训练环境') }}</span>
+            <span class="tag gray" data-testid="env-kind">{{ e.kind_label || (e.kind === 'test' ? '测试环境' : e.kind === 'breeding' ? '繁衍环境' : e.kind === 'general' ? '通用环境' : '训练环境') }}</span>
             <span class="tag" :class="e.auth_type === 'key' ? 'best' : 'gray'">{{ e.auth_type === 'key' ? '私钥' : '密码' }}</span>
             <span class="tag" :class="statusTagClass(e.last_status)" data-testid="env-status">{{ statusText(e.last_status) }}</span>
             <span class="env-head-sep" aria-hidden="true" />

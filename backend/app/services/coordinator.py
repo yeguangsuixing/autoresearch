@@ -1,7 +1,7 @@
 """目标协调者对话：用户可随时向目标协调者询问最新进展。
 
 每轮对话都重新读取目标实时状态（在途实验、最近完成、知识库、日志、模型训练专家战略、远端环境），
-再带上最近若干轮对话历史调用模型；协调者可使用只读远端文件工具与 run_bash（训练环境可写，测试环境只读）核实细节（经平台 SSH 在训练环境/测试环境执行，不读取平台本机目录）。
+再带上最近若干轮对话历史调用模型；协调者可使用远端文件读写工具与 run_bash（训练环境可写，测试环境只读，通用环境可读写）核实细节（经平台 SSH 在训练环境/测试环境/通用环境执行，不读取平台本机目录）。
 未启用真实模型时返回平台根据实时状态生成的确定性摘要。
 
 对话消息在后台线程保存（SQLite 写锁被模拟 tick 占用时自动重试），保存前先放入内存待写列表，
@@ -15,7 +15,7 @@ import re
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from uuid import uuid4
 
 from fastapi import HTTPException
@@ -49,6 +49,7 @@ from app.services import (
     history_summary,
     llm_trace,
     mcp,
+    projects,
     prompts,
     remote_exec,
     remote_tools,
@@ -62,6 +63,7 @@ from app.services import (
 from app.services import goals as goal_svc
 from app.services.agent import (
     FILE_READ_TOOLS,
+    FILE_WRITE_TOOLS,
     MAX_TOOL_OUTPUT,
     RUN_BASH_TOOL,
     _parse_tool_args,
@@ -121,7 +123,7 @@ COORDINATOR_TOOL_RULE = """工具用途与参数格式见 tools 字段（每个�
 - 启动实验前平台会检查项目训练契约；未校验/未通过时不会派发且目标自动暂停。此时告诉所有者先到项目编辑页修复信息/契约脚本并重新校验，然后点击「恢复派发」，不要反复调用 start_experiment。
 - 信息不足、需要所有者确认方向或做取舍时，用 ask_user 提问并结束本轮等待回答，不要自行假设。实验明显异常、反复失败、偏离约束、长时间无进展或资源浪费时，可自行调用 stop_experiment 停止（给 serial 与具体 reason）；也可自行决定冻结或解冻槽位，不必等待用户确认；冻结/解冻都不影响正在运行的实验。停止不会冻结槽位，槽位可被后续实验复用。
 - 需要独立调研/分析时用 spawn_subagent（默认只读研究助手；如确需子 Agent 修改训练环境允许范围内的文件，可在 spawn_subagent 显式传 writable=true 授权写权限；wait/background 与并发上限见工具说明）；用 list_subagents 查看、get_subagent 取详情、stop_subagent 停止。
-- 远端环境：训练环境（运行环境，训练代码/参考工程/实验工作目录所在机器）与测试环境（独立测试集所在机器，只读，可能未配置或与训练环境相同，见上下文「环境」块）。文件与命令工具必须用参数 env 指定环境（training 默认 / test），由平台通过 SSH 在对应环境执行：训练代码、实验工作目录、日志、训练结果用 env=training；测试集文件、测试脚本、测试集元数据用 env=test；上下文显示未配置独立测试环境时，测试集与训练代码在同一台训练环境机器上，用 env=training 并按需给出测试集路径；上下文显示运行环境未配置时，训练环境的文件与命令工具会报错（未配置独立测试环境时测试环境只读可用），应直接告知用户并提示先配置/绑定运行环境，不要尝试读取平台本机或用户本地文件。文件读取工具只读；run_bash 在训练环境可写（默认工作目录为训练环境基准目录；可修改训练环境允许范围内的文件，但不要修改测试集、指标脚本、训练数据或系统其他文件，不要启停实验/服务或执行破坏性命令），test 测试环境只读、不支持 run_bash。
+- 远端环境：训练环境（运行环境，训练代码/参考工程/实验工作目录所在机器）、测试环境（独立测试集所在机器，只读，可能未配置或与训练环境相同，见上下文「环境」块）与通用环境（项目绑定的读写环境，可绑定多个，见上下文「环境」→「通用环境」）。文件与命令工具必须用参数 env 指定环境（training 默认 / test / general），由平台通过 SSH 在对应环境执行：训练代码、实验工作目录、日志、训练结果用 env=training；测试集文件、测试脚本、测试集元数据用 env=test；通用环境用 env=general（env 也可写 general:<id>）并同时用 env_id 指定具体通用环境 id，未绑定通用环境或 env_id 不在项目绑定列表时会报错；上下文显示未配置独立测试环境时，测试集与训练代码在同一台训练环境机器上，用 env=training 并按需给出测试集路径；上下文显示运行环境未配置时，训练环境的文件与命令工具会报错（未配置独立测试环境时测试环境只读可用），应直接告知用户并提示先配置/绑定运行环境，不要尝试读取平台本机或用户本地文件。文件读取工具只读；write_file / edit_file 仅允许写入训练环境可写范围（参考目录、项目工作根目录与各实验工作目录内）或 general 通用环境，test 测试环境只读、禁止写入；run_bash 在训练环境可写（默认工作目录为训练环境基准目录；可修改训练环境允许范围内的文件，但不要修改测试集、指标脚本、训练数据或系统其他文件，不要启停实验/服务或执行破坏性命令），general 通用环境同样支持 run_bash，test 测试环境只读、不支持 run_bash。
 - 每次调用任何工具时都必须在参数中附带 purpose 字段：用一句简短中文（不超过 30 字）说明调用目的，例如「查看训练日志确认进度」，它会展示给用户。
 - 平台内置 Wiki（`/wiki` 接入文档）用 `wiki_search` 检索，属于平台自带文档，不是联网搜索；需要全文时用 `wiki_read`，不依赖搜索 provider。
 - 你不能直接修改目标状态或调度实验；用户需要暂停、恢复、终止、调整并发时，请提示用户在界面操作。
@@ -505,40 +507,80 @@ def _env_tool_with_description(tool: dict, description: str) -> dict:
 
 _COORDINATOR_FILE_TOOL_DESCRIPTIONS = {
     "list_files": (
-        "列出远端环境（env 指定：training 训练环境 / test 测试环境）目录中的文件与子目录（只读）。"
-        "由平台通过 SSH 在所选环境执行。"
+        "列出远端环境（env 指定：training 训练环境 / test 测试环境 / general 通用环境，general 需 env_id）"
+        "目录中的文件与子目录（只读）。由平台通过 SSH 在所选环境执行。"
     ),
     "read_file": (
         "读取远端环境中的文本文件内容（只读，可指定起止行号）。"
-        "用 env 指定环境：training 训练环境（训练代码、实验工作目录、日志）/ test 测试环境（只读测试集）。"
+        "用 env 指定环境：training 训练环境（训练代码、实验工作目录、日志）/ test 测试环境（只读测试集）"
+        "/ general 通用环境（项目绑定的读写环境，需同时用 env_id 指定具体通用环境）。"
     ),
     "search_files": (
         "按关键词搜索远端环境中的文本文件内容（只读）。"
-        "用 env 指定环境：training 训练环境 / test 测试环境（只读测试集）。"
+        "用 env 指定环境：training 训练环境 / test 测试环境（只读测试集）/ general 通用环境（需 env_id）。"
+    ),
+    "write_file": (
+        "在远端环境新建或覆盖文本文件（自动创建父目录）。"
+        "仅允许写入 training 训练环境可写范围（参考目录、项目工作根目录与各实验工作目录内）或 general 通用环境（需 env_id）；"
+        "test 测试环境只读，禁止写入。"
+    ),
+    "edit_file": (
+        "在远端环境对已有文本文件做精确字符串替换（old_string 必须在文件中唯一，或用 replace_all 替换全部）。"
+        "仅允许修改 training 训练环境可写范围或 general 通用环境（需 env_id）；test 测试环境只读，禁止修改。"
     ),
 }
 
 COORDINATOR_RUN_BASH_DESCRIPTION = (
-    "通过 SSH 在 env 指定的远端环境（training 训练环境可写 / test 测试环境只读）执行 shell 命令并返回输出；"
+    "通过 SSH 在 env 指定的远端环境（training 训练环境可写 / test 测试环境只读 / general 通用环境可读写）执行 shell 命令并返回输出；"
     "训练环境可读取/修改训练环境允许范围（参考目录、项目工作根目录与各实验工作目录）内的文件，用于查看、调试、修复或运行短命令；"
     "不要修改测试集、系统其他文件，不要启停实验或服务、不要执行破坏性命令。"
-    "测试环境只读，不支持 run_bash。"
+    "测试环境只读，不支持 run_bash；通用环境需同时用 env_id 指定具体通用环境。"
 )
+
+_COORDINATOR_ENV_PROP = {
+    "type": "string",
+    "enum": ["training", "test", "general"],
+    "description": (
+        "操作所在环境：默认 training（运行环境）；test 表示测试环境（测试集所在机器，只读）；"
+        "general 表示通用环境（项目绑定的读写环境，需同时用 env_id 指定具体通用环境；也可写 general:<env_id>）"
+    ),
+}
+_COORDINATOR_ENV_ID_PROP = {
+    "type": "integer",
+    "description": "通用环境 id（env=general 时必填；从上下文「环境」→「通用环境」中查看项目绑定的 id）",
+}
+
+
+def _coordinator_env_tool(tool: dict, description: str) -> dict:
+    """浅拷贝共享工具：替换描述并扩展 env 枚举（含 general）与 env_id 参数，不修改共享常量。"""
+    fn = tool.get("function") or {}
+    params = fn.get("parameters") or {}
+    props = dict(params.get("properties") or {})
+    props["env"] = dict(_COORDINATOR_ENV_PROP)
+    props["env_id"] = dict(_COORDINATOR_ENV_ID_PROP)
+    return {
+        "type": tool.get("type", "function"),
+        "function": {
+            **fn,
+            "description": description,
+            "parameters": {**params, "properties": props},
+        },
+    }
 
 
 def _coordinator_file_tools() -> list[dict]:
     out = []
-    for tool in FILE_READ_TOOLS:
+    for tool in (*FILE_READ_TOOLS, *FILE_WRITE_TOOLS):
         fn = tool.get("function") or {}
         name = str(fn.get("name") or "")
         desc = _COORDINATOR_FILE_TOOL_DESCRIPTIONS.get(name) or str(fn.get("description") or "")
-        out.append(_env_tool_with_description(tool, desc))
+        out.append(_coordinator_env_tool(tool, desc))
     return out
 
 
 CHAT_TOOLS = [
     *_coordinator_file_tools(),
-    _env_tool_with_description(RUN_BASH_TOOL, COORDINATOR_RUN_BASH_DESCRIPTION),
+    _coordinator_env_tool(RUN_BASH_TOOL, COORDINATOR_RUN_BASH_DESCRIPTION),
     *coordinator_tools.TOOLS,
 ]
 
@@ -559,6 +601,17 @@ def _chat_tools_for(db: Session, owner_id: int, secret: str | None = None, setti
 
 
 @dataclass
+class CoordinatorGeneralScope:
+    """单个通用环境的 scope 与元信息（不含任何凭据）。"""
+
+    env_id: int
+    name: str = ""
+    scope: remote_tools.RemoteScope | None = None
+    error: str = ""
+    meta: dict | None = None
+
+
+@dataclass
 class CoordinatorEnvScopes:
     """协调者本轮可用的远端环境上下文（只含安全元信息，不含任何凭据）。"""
 
@@ -568,6 +621,8 @@ class CoordinatorEnvScopes:
     test_error: str = ""
     training_env: dict | None = None
     test_env: dict | None = None
+    general_scopes: list[CoordinatorGeneralScope] = field(default_factory=list)
+    general_error: str = ""
 
 
 def _env_error_text(exc: Exception) -> str:
@@ -575,26 +630,79 @@ def _env_error_text(exc: Exception) -> str:
 
 
 _COORDINATOR_ENV_READ_TOOLS = ("list_files", "read_file", "search_files")
-_COORDINATOR_ENV_TOOLS = (*_COORDINATOR_ENV_READ_TOOLS, "run_bash")
+_COORDINATOR_ENV_TOOLS = (*_COORDINATOR_ENV_READ_TOOLS, "write_file", "edit_file", "run_bash")
+_COORDINATOR_GENERAL_TOOLS = _COORDINATOR_ENV_TOOLS
+
+
+def _run_scope_tool(scope: remote_tools.RemoteScope, name: str, args: dict) -> tuple[bool, str, str]:
+    """在给定远端 scope 上执行文件/命令工具。"""
+    if name == "list_files":
+        return remote_tools.list_files(scope, args)
+    if name == "read_file":
+        return remote_tools.read_file(scope, args)
+    if name == "search_files":
+        return remote_tools.search_files(scope, args)
+    if name == "write_file":
+        return remote_tools.write_file(scope, args)
+    if name == "edit_file":
+        return remote_tools.edit_file(scope, args)
+    return remote_tools.run_bash(scope, args)
+
+
+def _env_id_int(value) -> int | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int) and value > 0:
+        return value
+    if isinstance(value, str) and value.strip().isdigit():
+        parsed = int(value.strip())
+        return parsed if parsed > 0 else None
+    return None
 
 
 def _dispatch_env_tool(scopes: CoordinatorEnvScopes, name: str, args: dict) -> tuple[bool, str, str]:
-    """协调者远端工具分发：env=training（默认）走运行环境 scope（run_bash 可写）；env=test 走独立测试环境只读 scope。"""
+    """协调者远端工具分发：env=training（默认）走运行环境 scope（可写）；env=test 走独立测试环境只读 scope；
+    env=general（配合 env_id 或 general:<id>）走项目绑定的通用环境读写 scope（仅允许绑定列表内的 id）。"""
     args = args if isinstance(args, dict) else {}
     env_name = str(args.get("env") or "training").strip().lower()
-    if env_name not in ("training", "test"):
-        return False, "env 只能是 training 或 test", ""
+    general_id: int | None = None
+    if env_name.startswith("general:"):
+        suffix = env_name.split(":", 1)[1].strip()
+        env_name = "general"
+        general_id = _env_id_int(suffix)
+        if general_id is None:
+            return False, "通用环境不可用：env 格式应为 general 或 general:<环境 id>", ""
+    if env_name not in ("training", "test", "general"):
+        return False, "env 只能是 training / test / general", ""
+    if env_name == "general":
+        if not scopes.general_scopes:
+            reason = scopes.general_error or "项目未绑定通用环境"
+            return False, f"通用环境不可用：{reason}", ""
+        raw_id = general_id if general_id is not None else args.get("env_id")
+        if raw_id is None or raw_id == "":
+            return False, "通用环境不可用：请用 env_id 指定通用环境 id（env=general 或 env=general:<id>）", ""
+        chosen_id = _env_id_int(raw_id)
+        if chosen_id is None:
+            return False, "通用环境不可用：env_id 必须是正整数环境 id", ""
+        entry = next((g for g in scopes.general_scopes if g.env_id == chosen_id), None)
+        if entry is None:
+            return False, f"通用环境不可用：env_id={chosen_id} 不在项目绑定的通用环境列表中", ""
+        if entry.scope is None:
+            reason = entry.error or "未配置通用环境"
+            return False, f"通用环境不可用：{reason}", ""
+        if name not in _COORDINATOR_GENERAL_TOOLS:
+            return False, f"未知工具：{name}", ""
+        try:
+            return _run_scope_tool(entry.scope, name, args)
+        except Exception as exc:  # noqa: BLE001
+            return False, f"远端操作失败：{_env_error_text(exc)}", ""
     if env_name == "test":
         if scopes.test_scope is None:
             reason = scopes.test_error or "未配置独立测试环境（测试环境与运行环境相同或未配置）"
             return False, f"测试环境不可用：{reason}", ""
         if name in _COORDINATOR_ENV_READ_TOOLS:
             try:
-                if name == "list_files":
-                    return remote_tools.list_files(scopes.test_scope, args)
-                if name == "read_file":
-                    return remote_tools.read_file(scopes.test_scope, args)
-                return remote_tools.search_files(scopes.test_scope, args)
+                return _run_scope_tool(scopes.test_scope, name, args)
             except Exception as exc:  # noqa: BLE001
                 return False, f"远端操作失败：{_env_error_text(exc)}", ""
         return False, "测试环境只读，仅支持读取测试集", ""
@@ -603,13 +711,7 @@ def _dispatch_env_tool(scopes: CoordinatorEnvScopes, name: str, args: dict) -> t
         return False, f"运行环境不可用：{reason}，无法访问远端文件", ""
     if name in _COORDINATOR_ENV_TOOLS:
         try:
-            if name == "list_files":
-                return remote_tools.list_files(scopes.training_scope, args)
-            if name == "read_file":
-                return remote_tools.read_file(scopes.training_scope, args)
-            if name == "search_files":
-                return remote_tools.search_files(scopes.training_scope, args)
-            return remote_tools.run_bash(scopes.training_scope, args)
+            return _run_scope_tool(scopes.training_scope, name, args)
         except Exception as exc:  # noqa: BLE001
             return False, f"远端操作失败：{_env_error_text(exc)}", ""
     return False, f"未知工具：{name}", ""
@@ -1182,6 +1284,41 @@ def _build_context(
                 )
     scopes.test_env = test_meta
 
+    # 通用环境（可多选）：每个绑定的通用环境一个读写 scope；凭据读取失败只记录错误，绝不抛出
+    general_envs = projects.project_general_envs(db, project)
+    for gen_env in general_envs:
+        gen_ref = str(gen_env.reference_dir or "").strip()
+        gen_root = str(gen_env.remote_root or "").strip()
+        gen_project_root = remote_exec.project_remote_dir(gen_env, project.id)
+        gen_meta = {
+            "id": gen_env.id, "name": gen_env.name or "",
+            "reference_dir": gen_ref, "remote_root": gen_root, "project_root": gen_project_root,
+        }
+        gen_entry = CoordinatorGeneralScope(
+            env_id=gen_env.id, name=gen_env.name or "", meta=gen_meta,
+        )
+        if settings is None:
+            gen_entry.error = "未提供平台配置，无法读取通用环境凭据"
+        else:
+            try:
+                gen_target = training_env.target_for(gen_env, secret=getattr(settings, "fernet_secret", None))
+            except Exception as exc:  # noqa: BLE001
+                gen_target = None
+                gen_entry.error = f"读取通用环境凭据失败：{_env_error_text(exc)}"
+            if gen_target is not None:
+                gen_roots = _dedupe_roots([gen_ref, gen_root, gen_project_root])
+                gen_base = gen_ref or gen_project_root or gen_root
+                gen_entry.scope = remote_tools.RemoteScope(
+                    gen_target,
+                    read_roots=gen_roots,
+                    write_roots=gen_roots,
+                    base=gen_base,
+                    activate_cmd=gen_env.activate_cmd,
+                )
+        scopes.general_scopes.append(gen_entry)
+    if not general_envs:
+        scopes.general_error = "项目未绑定通用环境"
+
     if scopes.training_scope is not None:
         train_status = "已配置"
     elif env is None:
@@ -1214,6 +1351,7 @@ def _build_context(
             "文件工具与 run_bash 均经平台通过 SSH 在所选环境执行，不存在本机文件访问；"
             "env=training 为训练环境（run_bash 可写，可修改训练环境允许范围内的文件），env=test 为测试环境（只读测试集）。"
             "测试集相关读取用 test，训练代码/实验工作目录/日志用 training。"
+            "项目还可绑定通用环境（可多个，文件工具与 run_bash 均可读写），用 env=general 并配合 env_id 指定具体通用环境。"
         ),
         "运行环境（训练环境）": {
             "名称": (env.name if env is not None and env.name else "未配置"),
@@ -1234,6 +1372,24 @@ def _build_context(
             "参考目录": test_ref or "未配置",
             "工作根目录": test_root or "未配置",
         }
+    if general_envs:
+        general_items: list[dict] = []
+        for gen_entry in scopes.general_scopes:
+            gen_meta = gen_entry.meta or {}
+            if gen_entry.scope is not None:
+                gen_status = "已配置（可读写）"
+            else:
+                gen_status = f"不可用（{gen_entry.error or '未配置通用环境'}）"
+            general_items.append({
+                "id": gen_entry.env_id,
+                "名称": gen_entry.name or "未命名",
+                "状态": gen_status,
+                "参考目录": gen_meta.get("reference_dir") or "未配置",
+                "工作根目录": gen_meta.get("project_root") or gen_meta.get("remote_root") or "未配置",
+            })
+        env_ctx["通用环境"] = general_items
+    else:
+        env_ctx["通用环境"] = "未绑定通用环境"
 
     state = controls.effective_state(goal.id, goal.state)
     best_values = goal.best or []
@@ -2552,7 +2708,7 @@ def stream_chat(db: Session, user: User, goal_id: int, text: str, *, settings, t
                     )
                     # wait 模式等待子 Agent 期间被停止：及时打断并把该目标下子 Agent 级联停止
                     _raise_if_stopped()
-                elif name in ("list_files", "read_file", "search_files", "run_bash"):
+                elif name in ("list_files", "read_file", "search_files", "write_file", "edit_file", "run_bash"):
                     ok, summary, body = _dispatch_env_tool(scopes, name, args)
                 else:
                     ok, summary, body = False, f"未知工具：{name}", ""

@@ -22,7 +22,9 @@ const API_CLIENT_RUNTIME_EXPORTS = [
   'streamRequest',
   // endpoints/platform.ts
   'bindDraftBreedEnvs',
+  'bindDraftGeneralEnvs',
   'bindProjectBreedEnvs',
+  'bindProjectGeneralEnvs',
   'bindProjectEnv',
   'bindProjectTestEnv',
   'checkEnvOverlay',

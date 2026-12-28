@@ -713,6 +713,34 @@
               已绑定：{{ draftBreedEnvNames.join('、') }}
             </div>
           </div>
+          <div class="profile-sec" data-testid="chat-general-env-line">
+            <div class="profile-sec-head">
+              <b>通用环境</b>
+              <span class="row" style="gap: 6px; align-items: center">
+                <span class="profile-tag" data-testid="chat-general-env-count">{{ draftGeneralEnvIds.length ? `已选 ${draftGeneralEnvIds.length} 台` : '未绑定' }}</span>
+                <small v-if="generalEnvSaving" class="env-picker-hint" data-testid="chat-general-env-saving">保存中…</small>
+              </span>
+            </div>
+            <small class="profile-note" style="display: block">可绑定多台通用环境；协调者可通过 read_project_config 查看，并在通用环境上使用文件工具（可读写）与 run_bash。</small>
+            <div v-if="!generalEnvOptions.length && !envsError" class="profile-note" data-testid="chat-general-env-empty">暂无「通用环境」类型的运行环境，请先在环境管理页新建通用环境。</div>
+            <div v-else-if="generalEnvOptions.length" class="breed-env-options" data-testid="chat-general-env-options">
+              <label v-for="e in generalEnvOptions" :key="e.id" class="breed-env-option" :data-testid="'chat-general-env-option-' + e.id">
+                <input
+                  type="checkbox"
+                  :checked="draftGeneralEnvIds.includes(e.id)"
+                  :disabled="generalEnvSaving || pageLocked"
+                  @change="onGeneralEnvToggle(e.id, $event)"
+                />
+                <span>
+                  <b>{{ e.name }}</b>
+                  <small class="muted">{{ e.username }}@{{ e.host }}</small>
+                </span>
+              </label>
+            </div>
+            <div v-if="draftGeneralEnvIds.length" class="profile-note" data-testid="chat-general-env-names">
+              已绑定：{{ draftGeneralEnvNames.join('、') }}
+            </div>
+          </div>
           <div class="profile-sec" data-testid="chat-tests-section">
             <div class="profile-sec-head">
               <b>独立测试集（{{ draft.tests.length }}）</b>
@@ -896,7 +924,7 @@ import MarkdownIt from 'markdown-it'
 import { getActivePinia } from 'pinia'
 import { useUiStore } from '../stores/ui'
 import { ElMessageBox } from 'element-plus/es/components/message-box/index'
-import { api, bindDraftBreedEnvs, exportDraftChat, getDraftLlmRequests, listTrainingEnvs, streamGet, streamRequest, validateDraftContract } from '../api/client'
+import { api, bindDraftBreedEnvs, bindDraftGeneralEnvs, exportDraftChat, getDraftLlmRequests, listTrainingEnvs, streamGet, streamRequest, validateDraftContract } from '../api/client'
 import type { ChatAttachment, ChatSegment, LlmRequestLog, ProjectContract, TrainingEnv } from '../api/types'
 import AskDetail from '../components/AskDetail.vue'
 import LlmRequestDialog from '../components/LlmRequestDialog.vue'
@@ -1359,10 +1387,11 @@ const envs = ref<TrainingEnv[]>([])
 function envKindOf(e: TrainingEnv): string {
   return String(e.kind || 'training')
 }
-// 项目槽位只能绑定同类型环境：训练环境 / 测试环境 / 繁衍环境
+// 项目槽位只能绑定同类型环境：训练环境 / 测试环境 / 繁衍环境 / 通用环境
 const trainingEnvOptions = computed(() => envs.value.filter((e) => envKindOf(e) === 'training'))
 const testEnvOptions = computed(() => envs.value.filter((e) => envKindOf(e) === 'test'))
 const breedingEnvOptions = computed(() => envs.value.filter((e) => envKindOf(e) === 'breeding'))
+const generalEnvOptions = computed(() => envs.value.filter((e) => envKindOf(e) === 'general'))
 const envsError = ref('')
 const envSaving = ref(false)
 const testEnvSaving = ref(false)
@@ -1471,6 +1500,102 @@ async function onBreedEnvToggle(id: number, event: Event) {
     ElMessage.error(errText(e))
   } finally {
     breedEnvSaving.value = false
+  }
+}
+
+// 通用环境（草稿阶段多选）：以 draft.general_env_ids 为准
+const generalEnvSaving = ref(false)
+const draftGeneralEnvIds = computed<number[]>(() => {
+  const raw = draft.value?.general_env_ids
+  if (!Array.isArray(raw)) return []
+  const out: number[] = []
+  for (const v of raw) {
+    const n = Number(v)
+    if (Number.isInteger(n) && n > 0 && !out.includes(n)) out.push(n)
+  }
+  return out
+})
+const draftGeneralEnvNames = computed<string[]>(() => {
+  const d = draft.value
+  if (!d) return []
+  const names = new Map<number, string>()
+  if (Array.isArray(d.general_envs)) {
+    for (const e of d.general_envs) {
+      const id = Number(e?.id)
+      if (Number.isInteger(id) && id > 0 && e?.name) names.set(id, String(e.name))
+    }
+  }
+  for (const e of envs.value) {
+    if (e && e.id && e.name) names.set(e.id, e.name)
+  }
+  return draftGeneralEnvIds.value.map((id) => names.get(id) || `环境 #${id}`)
+})
+
+function orderGeneralEnvIds(ids: number[]): number[] {
+  const set = new Set(ids)
+  const out: number[] = []
+  for (const e of envs.value) {
+    if (set.has(e.id)) {
+      out.push(e.id)
+      set.delete(e.id)
+    }
+  }
+  for (const id of ids) {
+    if (set.has(id)) {
+      out.push(id)
+      set.delete(id)
+    }
+  }
+  return out
+}
+
+async function onGeneralEnvToggle(id: number, event: Event) {
+  const el = event.target as HTMLInputElement | null
+  const current = draft.value
+  if (!current) return
+  const prev = draftGeneralEnvIds.value
+  if (pageLocked.value) {
+    if (el) el.checked = prev.includes(id)
+    return
+  }
+  if (generalEnvSaving.value) {
+    if (el) el.checked = prev.includes(id)
+    return
+  }
+  const has = prev.includes(id)
+  const checked = el ? !!el.checked : !has
+  if (checked === has) return
+  const next = orderGeneralEnvIds(checked ? [...prev, id] : prev.filter((x) => x !== id))
+  const draftId = current.id
+  generalEnvSaving.value = true
+  // 乐观更新勾选状态；失败时回滚
+  current.general_env_ids = next
+  try {
+    const res = await bindDraftGeneralEnvs(draftId, next)
+    if (!draft.value || draft.value.id !== draftId) return
+    if (
+      res &&
+      typeof res === 'object' &&
+      res.id === draftId &&
+      Array.isArray(res.messages) &&
+      Array.isArray(res.values) &&
+      'general_env_ids' in res
+    ) {
+      const prevContext = draft.value.context
+      draft.value = res
+      if (!draft.value.context && prevContext) draft.value.context = prevContext
+    } else if (res && typeof res === 'object' && Array.isArray((res as any).general_env_ids)) {
+      draft.value = { ...draft.value, general_env_ids: (res as any).general_env_ids }
+    }
+    ElMessage.success(next.length ? '通用环境已更新' : '已解绑全部通用环境')
+  } catch (e) {
+    if (draft.value && draft.value.id === draftId) {
+      draft.value = { ...draft.value, general_env_ids: prev }
+    }
+    if (el) el.checked = prev.includes(id)
+    ElMessage.error(errText(e))
+  } finally {
+    generalEnvSaving.value = false
   }
 }
 

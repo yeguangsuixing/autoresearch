@@ -207,6 +207,14 @@ def project_breed_envs(db: Session, project: Project) -> list[TrainingEnv]:
     return training_env.valid_envs_for_owner(db, project.owner_id, project.breed_env_ids)
 
 
+def project_general_envs(db: Session, project: Project) -> list[TrainingEnv]:
+    """项目绑定的有效通用环境（存在且属于项目属主，kind=general），按项目绑定顺序返回。"""
+    return [
+        e for e in training_env.valid_envs_for_owner(db, project.owner_id, project.general_env_ids)
+        if training_env.env_kind(e) == "general"
+    ]
+
+
 def project_dto(db: Session, project: Project, user: User, with_goals: bool = True, with_messages: bool = True) -> dict:
     ver = current_version(db, project)
     owner = project.owner_id == user.id
@@ -225,6 +233,8 @@ def project_dto(db: Session, project: Project, user: User, with_goals: bool = Tr
         test_env = None
     # 繁衍环境（多选）：id 列表对所有可见成员返回，摘要仅属主可见
     breed_envs = project_breed_envs(db, project)
+    # 通用环境（多选）：同繁衍环境，id 列表对所有可见成员返回，摘要仅属主可见
+    general_envs = project_general_envs(db, project)
     tt = project_task_type(project)
     resource_options = training_env.resource_options(env) if (owner and env is not None) else training_env.resource_options(None)
     dto = {
@@ -246,6 +256,8 @@ def project_dto(db: Session, project: Project, user: User, with_goals: bool = Tr
         "test_env": training_env.env_summary(test_env) if owner else None,
         "breed_env_ids": [e.id for e in breed_envs],
         "breed_envs": [training_env.env_summary(e) for e in breed_envs] if owner else [],
+        "general_env_ids": [e.id for e in general_envs],
+        "general_envs": [training_env.env_summary(e) for e in general_envs] if owner else [],
         "contract": project.contract,
         "run_command": getattr(project, "run_command", None) or "",
         "created_at": local_str(project.created_at), "updated_at": local_str(project.updated_at),
@@ -310,6 +322,14 @@ def _draft_breed_raw_ids(d: ConversationDraft, project=None):
     return raw
 
 
+def _draft_general_raw_ids(d: ConversationDraft, project=None):
+    """草稿生效的通用环境原始 id 列表：优先草稿自身；modify 草稿为 None 时回退项目当前绑定。"""
+    raw = getattr(d, "general_env_ids", None)
+    if raw is None and d.kind == "modify" and project is not None:
+        raw = getattr(project, "general_env_ids", None)
+    return raw
+
+
 def _draft_messages_dto(messages, fallback_created_at: str | None = None) -> list:
     """草稿消息 DTO：助手消息补充有序片段 segments（旧数据缺失时返回 []），并保持旧字段兼容。"""
     out: list = []
@@ -346,9 +366,16 @@ def draft_dto(d: ConversationDraft, current_info: list | None = None, domain: in
     if db is not None:
         breed_envs = training_env.valid_envs_for_owner(db, d.user_id, _draft_breed_raw_ids(d, project))
         breed_env_ids = [e.id for e in breed_envs]
+        general_envs = [
+            e for e in training_env.valid_envs_for_owner(db, d.user_id, _draft_general_raw_ids(d, project))
+            if training_env.env_kind(e) == "general"
+        ]
+        general_env_ids = [e.id for e in general_envs]
     else:
         breed_envs = []
         breed_env_ids = training_env.normalize_env_ids(_draft_breed_raw_ids(d, project))
+        general_envs = []
+        general_env_ids = training_env.normalize_env_ids(_draft_general_raw_ids(d, project))
     changed = True
     if d.kind == "modify" and project is not None and current_info is not None:
         env_changed = getattr(d, "env_id", None) is not None and getattr(d, "env_id", None) != getattr(project, "env_id", None)
@@ -360,10 +387,17 @@ def draft_dto(d: ConversationDraft, current_info: list | None = None, domain: in
         breed_env_changed = (
             getattr(d, "breed_env_ids", None) is not None and breed_env_ids != project_breed_ids
         )
+        if db is not None:
+            project_general_ids = [e.id for e in project_general_envs(db, project)]
+        else:
+            project_general_ids = training_env.normalize_env_ids(getattr(project, "general_env_ids", None))
+        general_env_changed = (
+            getattr(d, "general_env_ids", None) is not None and general_env_ids != project_general_ids
+        )
         changed = bool(
             d.test_changed or d.ds_changed
             or any(d.values[i] != current_info[i] for i in range(6))
-            or env_changed or test_env_changed or breed_env_changed
+            or env_changed or test_env_changed or breed_env_changed or general_env_changed
         )
     contract = getattr(d, "contract", None)
     if (
@@ -389,6 +423,8 @@ def draft_dto(d: ConversationDraft, current_info: list | None = None, domain: in
         "test_env_id": getattr(d, "test_env_id", None),
         "breed_env_ids": breed_env_ids,
         "breed_envs": [training_env.env_summary(e) for e in breed_envs],
+        "general_env_ids": general_env_ids,
+        "general_envs": [training_env.env_summary(e) for e in general_envs],
         "values": d.values, "rows": d.rows,
         "tests": d.tests, "messages": _draft_messages_dto(d.messages, local_str(d.created_at)), "index": d.index, "test_changed": d.test_changed,
         "ds_changed": d.ds_changed, "keys": keys, "ready": bool(complete), "changed": changed,
@@ -462,6 +498,7 @@ def create_draft(db: Session, user: User, kind: str, project_id: int | None = No
     env_id = None
     test_env_id = None
     breed_env_ids: list[int] = []
+    general_env_ids: list[int] = []
     if kind == "modify":
         if project_id is None:
             raise HTTPException(status_code=422, detail="修改项目需要 project_id")
@@ -475,9 +512,10 @@ def create_draft(db: Session, user: User, kind: str, project_id: int | None = No
         env_id = project.env_id  # 保留项目已有的训练环境绑定
         test_env_id = project.test_env_id  # 保留项目已有的测试环境绑定
         breed_env_ids = training_env.normalize_env_ids(project.breed_env_ids)  # 复制项目当前的繁衍环境绑定
+        general_env_ids = training_env.normalize_env_ids(project.general_env_ids)  # 复制项目当前的通用环境绑定
     d = ConversationDraft(
         firm_id=user.firm_id, user_id=user.id, project_id=project_id, env_id=env_id, test_env_id=test_env_id,
-        breed_env_ids=breed_env_ids,
+        breed_env_ids=breed_env_ids, general_env_ids=general_env_ids,
         kind=kind, values=values, rows=rows, tests=tests, messages=messages, index=index, status="draft",
     )
     db.add(d)
@@ -525,6 +563,31 @@ def set_draft_breeding_envs(db: Session, user: User, draft_id: int, raw_ids) -> 
     """草稿阶段绑定/解绑繁衍环境（多选列表）；返回更新后的草稿。"""
     draft = get_draft_for_user(db, user, draft_id)
     draft.breed_env_ids = training_env.clean_submitted_env_ids(db, user.id, raw_ids, expected_kind="breeding")
+    db.commit()
+    db.refresh(draft)
+    return draft
+
+
+def set_project_general_envs(db: Session, user: User, project_id: int, raw_ids) -> list[int]:
+    """绑定/解绑项目通用环境（多选列表）：owner 校验、校验环境归属与 kind=general、去重保持顺序并写审计日志。"""
+    project = get_owned_project(db, user, project_id)
+    ids = training_env.clean_submitted_env_ids(db, user.id, raw_ids, expected_kind="general")
+    project.general_env_ids = ids
+    db.add(AuditLog(
+        firm_id=project.firm_id,
+        user_id=user.id,
+        action="project.general_envs",
+        detail={"project_id": project.id, "env_ids": ids},
+    ))
+    db.commit()
+    db.refresh(project)
+    return list(project.general_env_ids or [])
+
+
+def set_draft_general_envs(db: Session, user: User, draft_id: int, raw_ids) -> ConversationDraft:
+    """草稿阶段绑定/解绑通用环境（多选列表）；返回更新后的草稿。"""
+    draft = get_draft_for_user(db, user, draft_id)
+    draft.general_env_ids = training_env.clean_submitted_env_ids(db, user.id, raw_ids, expected_kind="general")
     db.commit()
     db.refresh(draft)
     return draft
@@ -1575,9 +1638,14 @@ def confirm_draft(db: Session, user: User, draft_id: int, brief: str = "", setti
         manifest_env = _manifest_env(db, user.id, d.env_id)
         base = empty_base_metrics(metric_count_for(custom_names, task_type))
         breed_ids = [e.id for e in training_env.valid_envs_for_owner(db, user.id, getattr(d, "breed_env_ids", None))]
+        general_ids = [
+            e.id for e in training_env.valid_envs_for_owner(db, user.id, getattr(d, "general_env_ids", None))
+            if training_env.env_kind(e) == "general"
+        ]
         project = Project(
             firm_id=user.firm_id, owner_id=user.id, name=d.values[0], domain=domain, share=False,
-            env_id=d.env_id, test_env_id=d.test_env_id, breed_env_ids=breed_ids, task_type=task_type,
+            env_id=d.env_id, test_env_id=d.test_env_id, breed_env_ids=breed_ids, general_env_ids=general_ids,
+            task_type=task_type,
             info=list(d.values), metric_keys=keys, base_metrics=base, metric_names=custom_names,
             contract=copy.deepcopy(d.contract) if d.contract else None,
         )
@@ -1605,9 +1673,17 @@ def confirm_draft(db: Session, user: User, draft_id: int, brief: str = "", setti
         if getattr(d, "breed_env_ids", None) is not None:
             draft_breed_ids = [e.id for e in training_env.valid_envs_for_owner(db, user.id, d.breed_env_ids)]
         breed_env_changed = draft_breed_ids is not None and draft_breed_ids != project_breed_ids
+        project_general_ids = [e.id for e in project_general_envs(db, project)]
+        draft_general_ids = None
+        if getattr(d, "general_env_ids", None) is not None:
+            draft_general_ids = [
+                e.id for e in training_env.valid_envs_for_owner(db, user.id, d.general_env_ids)
+                if training_env.env_kind(e) == "general"
+            ]
+        general_env_changed = draft_general_ids is not None and draft_general_ids != project_general_ids
         changed = bool(
             d.test_changed or d.ds_changed or any(d.values[i] != prev.info[i] for i in range(6))
-            or env_changed or test_env_changed or breed_env_changed
+            or env_changed or test_env_changed or breed_env_changed or general_env_changed
         )
         if not changed:
             raise HTTPException(status_code=409, detail="未检测到项目变更")
@@ -1634,6 +1710,8 @@ def confirm_draft(db: Session, user: User, draft_id: int, brief: str = "", setti
             project.test_env_id = d.test_env_id
         if draft_breed_ids is not None:
             project.breed_env_ids = draft_breed_ids
+        if draft_general_ids is not None:
+            project.general_env_ids = draft_general_ids
         if d.contract:
             project.contract = copy.deepcopy(d.contract)
         elif env_changed or test_env_changed:

@@ -185,6 +185,10 @@ export interface Project {
   breed_env_ids?: number[]
   /** 绑定的繁衍环境摘要（仅属主返回；非属主为空数组，后端旧响应可能缺省） */
   breed_envs?: TrainingEnvRef[]
+  /** 绑定的通用环境 id 列表（按绑定顺序；与训练/测试/繁衍环境相互独立） */
+  general_env_ids?: number[]
+  /** 绑定的通用环境摘要（仅属主返回；非属主为空数组，后端旧响应可能缺省） */
+  general_envs?: TrainingEnvRef[]
   /** 最近一次训练契约校验结果；null / 缺省表示尚未校验 */
   contract?: ProjectContract | null
   /** 项目级默认训练启动命令模板（可选，支持 GPU 占位符） */

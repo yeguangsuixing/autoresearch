@@ -265,8 +265,8 @@ def test_stream_chat_training_env_tools(client, h_admin1, app, fake_remote, fake
     assert "cd /data/ref-project || exit 97" in script
 
     # 模型看到的工具 schema 含 env 枚举
-    for tool in ("list_files", "read_file", "search_files", "run_bash"):
-        assert schemas[0][tool]["parameters"]["properties"]["env"]["enum"] == ["training", "test"], tool
+    for tool in ("list_files", "read_file", "search_files", "write_file", "edit_file", "run_bash"):
+        assert schemas[0][tool]["parameters"]["properties"]["env"]["enum"] == ["training", "test", "general"], tool
 
 
 # ---------------------------------------------------------------- (c) env=test 只读测试环境
@@ -305,7 +305,7 @@ def test_stream_chat_test_env_readonly(client, h_admin1, app, fake_remote, fake_
     assert not any(c[0] == "run" and "rm -rf" in c[2] for c in fake_remote.calls)
     assert not fake_remote.write_calls
 
-    # 直接分发：测试环境拒绝写入/编辑/run_bash；未知 env 报错
+    # 直接分发：测试环境拒绝写入/编辑/run_bash；未知 env 报错；未绑定通用环境时 general 报错
     with app.state.session_factory() as db:
         goal = db.get(Goal, g["id"])
         _ctx, scopes = coordinator._build_context(db, goal, goal.project.owner_id, settings=app.state.settings)
@@ -317,10 +317,12 @@ def test_stream_chat_test_env_readonly(client, h_admin1, app, fake_remote, fake_
         ok, summary, _ = coordinator._dispatch_env_tool(scopes, name, args)
         assert ok is False and summary == "测试环境只读，仅支持读取测试集", name
     ok, summary, _ = coordinator._dispatch_env_tool(scopes, "list_files", {"env": "bogus"})
-    assert ok is False and summary == "env 只能是 training 或 test"
-    # 协调者工具集不含写入工具
+    assert ok is False and summary == "env 只能是 training / test / general"
+    ok, summary, _ = coordinator._dispatch_env_tool(scopes, "list_files", {"env": "general", "env_id": 1})
+    assert ok is False and summary.startswith("通用环境不可用：")
+    # 协调者工具集含写入工具（仅训练环境可写范围与通用环境允许写入，测试环境只读拒绝）
     names = {t["function"]["name"] for t in coordinator.CHAT_TOOLS}
-    assert "write_file" not in names and "edit_file" not in names
+    assert "write_file" in names and "edit_file" in names
     assert {"list_files", "read_file", "search_files", "run_bash"} <= names
 
 
@@ -432,10 +434,11 @@ def test_system_prompt_and_tool_descriptions_mention_envs(client, h_admin1, app)
 
 def test_chat_tools_schema_env_enum():
     by_name = {t["function"]["name"]: t["function"] for t in coordinator.CHAT_TOOLS}
-    for name in ("list_files", "read_file", "search_files", "run_bash"):
+    for name in ("list_files", "read_file", "search_files", "write_file", "edit_file", "run_bash"):
         props = by_name[name]["parameters"]["properties"]
         assert "purpose" in props, name
-        assert props["env"]["type"] == "string" and props["env"]["enum"] == ["training", "test"], name
+        assert props["env"]["type"] == "string" and props["env"]["enum"] == ["training", "test", "general"], name
+        assert props["env_id"]["type"] == "integer", name
     assert "SSH" in by_name["run_bash"]["description"]
     assert "test" in by_name["run_bash"]["description"]
     for name in ("list_files", "read_file", "search_files"):

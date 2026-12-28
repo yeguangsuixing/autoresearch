@@ -323,7 +323,7 @@
         </div>
       </div>
       <template v-if="project.mine">
-        <small class="muted">绑定 SSH 远端训练环境后，本项目进入真实训练模式；解绑后退回模拟模式。训练环境统一在环境管理页维护。测试环境可与训练环境不同；未单独绑定则测试集与测试环境使用训练环境。</small>
+        <small class="muted">绑定 SSH 远端训练环境后，本项目进入真实训练模式；解绑后退回模拟模式。训练环境统一在环境管理页维护。测试环境可与训练环境不同；未单独绑定则测试集与测试环境使用训练环境。繁衍环境、通用环境为相互独立的项目可选绑定（见下方对应面板）。</small>
         <div class="row" style="margin-top: 6px">
           <button class="link" data-testid="project-env-manage" @click="router.push('/environments')">管理训练环境 →</button>
         </div>
@@ -365,7 +365,7 @@
         </div>
       </div>
       <template v-if="project.mine">
-        <small class="muted">独立测试环境用于运行独立测试集；未单独绑定则测试环境与训练环境相同。</small>
+        <small class="muted">独立测试环境用于运行独立测试集；未单独绑定则测试环境与训练环境相同。繁衍环境、通用环境为相互独立的项目可选绑定（见下方对应面板）。</small>
         <div v-if="boundTestEnv" class="kv" style="margin-top: 8px" data-testid="project-test-env-detail">
           <div><span>SSH 主机</span><span>{{ boundTestEnv.username }}@{{ boundTestEnv.host }}:{{ boundTestEnv.port }}</span></div>
           <div><span>远端工作目录</span><span>{{ boundTestEnv.remote_root }}</span></div>
@@ -424,6 +424,51 @@
       <template v-else>
         <p style="margin: 6px 0 0" data-testid="project-breed-env-readonly">
           {{ breedEnvIds.length ? `已绑定 ${breedEnvIds.length} 台繁衍环境` : '未绑定繁衍环境' }}
+        </p>
+      </template>
+    </section>
+
+    <section class="panel" data-testid="project-general-env-section">
+      <div class="between">
+        <h2 style="margin: 0">通用环境</h2>
+        <div class="row" style="gap: 4px; align-items: center">
+          <span class="tag" :class="generalEnvIds.length ? 'run' : 'gray'" data-testid="project-general-env-current">{{ generalEnvCurrentLabel }}</span>
+          <button
+            v-if="project.mine"
+            type="button"
+            class="env-edit-icon"
+            data-testid="general-env-edit"
+            title="修改通用环境"
+            aria-label="修改通用环境"
+            @click="openGeneralEnvDialog"
+          >
+            <svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true">
+              <path fill="currentColor" d="M11.7 1.3a1 1 0 0 1 1.4 0l1.6 1.6a1 1 0 0 1 0 1.4l-8.6 8.6-3.6.9a.5.5 0 0 1-.6-.6l.9-3.6 8.9-8.3Zm-.7 2.4-7.6 7.1-.5 2 2-.5 7.1-7.6-1-1Z" />
+            </svg>
+          </button>
+        </div>
+      </div>
+      <template v-if="project.mine">
+        <small class="muted">通用环境与训练/测试/繁衍环境相互独立，可绑定多台；协调者可通过 read_project_config 查看已绑定的通用环境，并使用文件工具（list_files / read_file / search_files / write_file / edit_file）和 run_bash 在通用环境上读写已授权目录。</small>
+        <div class="row" style="margin-top: 6px">
+          <button class="link" data-testid="project-general-env-manage" @click="router.push('/environments')">管理运行环境 →</button>
+        </div>
+        <div v-if="boundGeneralEnvs.length" class="kv" style="margin-top: 8px" data-testid="project-general-env-detail">
+          <div v-for="e in boundGeneralEnvs" :key="e.id" data-testid="project-general-env-item">
+            <span>{{ e.name }}</span>
+            <span>{{ e.username }}@{{ e.host }}{{ e.port ? ':' + e.port : '' }} · {{ e.remote_root }}</span>
+          </div>
+        </div>
+        <p v-else-if="generalEnvIds.length" class="muted" style="margin: 8px 0 0" data-testid="project-general-env-detail-missing">
+          已绑定 {{ generalEnvIds.length }} 台通用环境，主机信息未加载。
+        </p>
+        <p v-else class="muted" style="margin: 8px 0 0" data-testid="project-general-env-empty">
+          尚未绑定通用环境
+        </p>
+      </template>
+      <template v-else>
+        <p style="margin: 6px 0 0" data-testid="project-general-env-readonly">
+          {{ generalEnvIds.length ? `已绑定 ${generalEnvIds.length} 台通用环境` : '未绑定通用环境' }}
         </p>
       </template>
     </section>
@@ -758,6 +803,40 @@
       </div>
     </el-dialog>
     <el-dialog
+      v-model="generalEnvOpen"
+      title="修改通用环境"
+      width="min(560px, 96vw)"
+      destroy-on-close
+      data-testid="general-env-dialog"
+      :close-on-click-modal="!generalEnvSaving"
+    >
+      <p class="muted" style="margin-top: 0">
+        可同时勾选多台通用环境；协调者可通过 read_project_config 查看已绑定的通用环境，并使用文件工具（可读写）与 run_bash 在通用环境上读写已授权目录。通用环境在环境管理页维护。
+      </p>
+      <small v-if="envLoadError" style="color: #b0322c; display: block; margin-bottom: 6px" data-testid="general-env-load-error">{{ envLoadError }}</small>
+      <p v-if="!generalEnvOptions.length" class="muted" style="margin: 6px 0" data-testid="general-env-empty-hint">
+        暂无「通用环境」类型的运行环境，请先在环境管理页新建通用环境。
+      </p>
+      <div v-else class="breed-env-options" data-testid="general-env-options">
+        <label v-for="e in generalEnvOptions" :key="e.id" class="breed-env-option" :data-testid="'general-env-option-' + e.id">
+          <input v-model="selectedGeneralEnvIds" type="checkbox" :value="e.id" :disabled="generalEnvSaving" />
+          <span>
+            <b>{{ e.name }}</b>
+            <small class="muted">{{ e.username }}@{{ e.host }}{{ e.port ? ':' + e.port : '' }}</small>
+          </span>
+        </label>
+      </div>
+      <p v-if="generalEnvError" role="alert" data-testid="project-general-env-error" style="color: #b0322c; margin: 6px 0 0">
+        {{ generalEnvError }}
+      </p>
+      <div class="row" style="justify-content: flex-end; margin-top: 14px; gap: 8px">
+        <button data-testid="general-env-cancel" :disabled="generalEnvSaving" @click="generalEnvOpen = false">取消</button>
+        <button class="primary" data-testid="general-env-save" :disabled="generalEnvSaving || !generalEnvOptions.length" @click="saveGeneralEnvs">
+          {{ generalEnvSaving ? '保存中…' : '保存绑定' }}
+        </button>
+      </div>
+    </el-dialog>
+    <el-dialog
       v-model="breedingTaskOpen"
       title="新建数据繁衍任务"
       width="min(640px, 96vw)"
@@ -937,6 +1016,7 @@ import {
   api,
   bindProjectBreedEnvs,
   bindProjectEnv,
+  bindProjectGeneralEnvs,
   bindProjectTestEnv,
   checkProjectTests,
   deleteProjectTest,
@@ -1029,6 +1109,10 @@ const breedEnvOpen = ref(false)
 const selectedBreedEnvIds = ref<number[]>([])
 const breedEnvSaving = ref(false)
 const breedEnvError = ref('')
+const generalEnvOpen = ref(false)
+const selectedGeneralEnvIds = ref<number[]>([])
+const generalEnvSaving = ref(false)
+const generalEnvError = ref('')
 const profileOpen = ref(false)
 const profileValues = ref<string[]>(['', '', '', '', '', ''])
 const profileSaving = ref(false)
@@ -1381,6 +1465,79 @@ async function saveBreedEnvs() {
   }
 }
 
+/* ---------- 项目通用环境（多选，独立于训练/测试/繁衍环境） ---------- */
+const generalEnvIds = computed<number[]>(() => {
+  const p = project.value
+  if (!p) return []
+  const out: number[] = []
+  const push = (v: any) => {
+    const n = Number(v)
+    if (Number.isInteger(n) && n > 0 && !out.includes(n)) out.push(n)
+  }
+  if (Array.isArray(p.general_env_ids)) p.general_env_ids.forEach(push)
+  else if (Array.isArray(p.general_envs)) p.general_envs.forEach((e) => e && push(e.id))
+  return out
+})
+
+const boundGeneralEnvs = computed<TrainingEnvRef[]>(() => {
+  const p = project.value
+  if (!p) return []
+  const ids = generalEnvIds.value
+  if (!ids.length) return []
+  const embedded = Array.isArray(p.general_envs) ? p.general_envs : []
+  const out: TrainingEnvRef[] = []
+  for (const id of ids) {
+    const fromProject = embedded.find((e) => e && e.id === id)
+    if (fromProject) {
+      out.push(fromProject)
+      continue
+    }
+    const fromList = envs.value.find((e) => e.id === id)
+    if (fromList) {
+      const ref = toEnvRef(fromList)
+      if (ref) out.push(ref)
+    }
+  }
+  return out
+})
+
+const generalEnvCurrentLabel = computed(() => (generalEnvIds.value.length ? `已绑定 ${generalEnvIds.value.length} 台` : '未绑定'))
+
+function openGeneralEnvDialog() {
+  if (!project.value || !project.value.mine) return
+  generalEnvError.value = ''
+  selectedGeneralEnvIds.value = [...generalEnvIds.value]
+  generalEnvOpen.value = true
+}
+
+async function saveGeneralEnvs() {
+  const p = project.value
+  if (!p || generalEnvSaving.value) return
+  generalEnvError.value = ''
+  const chosen = new Set(selectedGeneralEnvIds.value.map((v) => Number(v)).filter((n) => Number.isInteger(n) && n > 0))
+  // 保持 envs 顺序（同时去重），不在当前列表中的 id 不提交
+  const envIds: number[] = []
+  for (const e of envs.value) {
+    if (chosen.has(e.id) && !envIds.includes(e.id)) envIds.push(e.id)
+  }
+  generalEnvSaving.value = true
+  try {
+    const res = await bindProjectGeneralEnvs(p.id, envIds)
+    const savedIds = res && Array.isArray(res.general_env_ids) ? res.general_env_ids : envIds
+    p.general_env_ids = savedIds
+    p.general_envs = savedIds
+      .map((id) => toEnvRef(envs.value.find((e) => e.id === id)))
+      .filter((e): e is TrainingEnvRef => !!e)
+    generalEnvOpen.value = false
+    ElMessage.success('通用环境已保存')
+    await load()
+  } catch (e) {
+    generalEnvError.value = errText(e)
+  } finally {
+    generalEnvSaving.value = false
+  }
+}
+
 function toEnvRef(e: TrainingEnv | undefined): TrainingEnvRef | null {
   if (!e) return null
   return { id: e.id, name: e.name, host: e.host, port: e.port, username: e.username, remote_root: e.remote_root, reference_dir: e.reference_dir }
@@ -1524,6 +1681,7 @@ function envKindOf(e: TrainingEnv): string {
 const trainingEnvChoices = computed(() => envs.value.filter((e) => envKindOf(e) === 'training'))
 const testEnvChoices = computed(() => envs.value.filter((e) => envKindOf(e) === 'test'))
 const breedingEnvOptions = computed(() => envs.value.filter((e) => envKindOf(e) === 'breeding'))
+const generalEnvOptions = computed(() => envs.value.filter((e) => envKindOf(e) === 'general'))
 
 /** 项目已绑定的繁衍环境列表（缺省按 [] 处理；非 owner 后端返回 []） */
 const breedingEnvs = computed(() => breeding.value?.envs || [])
