@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs'
+import { resolve } from 'node:path'
 import { flushPromises, mount } from '@vue/test-utils'
 import { afterEach, describe, expect, it } from 'vitest'
 import { nextTick } from 'vue'
@@ -36,7 +38,8 @@ describe('ExecutionModeGuide 执行方式对比时序图与建议', () => {
     expect(dialog.querySelector('[data-testid="execution-mode-card-platform"]')).not.toBeNull()
     expect(dialog.querySelector('[data-testid="execution-mode-card-executor"]')).not.toBeNull()
     // 两个模式都用带箭头的时序图：角色列 + 箭头 + 自身动作
-    expect(dialog.querySelectorAll('.seq-actor').length).toBe(3 + 4)
+    // 两种模式角色列一致（4 列）：协调者、平台、执行者、远端训练
+    expect(dialog.querySelectorAll('.seq-actor').length).toBe(4 + 4)
     expect(dialog.querySelectorAll('.seq-arrow').length).toBeGreaterThanOrEqual(8)
     expect(dialog.querySelectorAll('.seq-self').length).toBeGreaterThanOrEqual(3)
     // 既有向右箭头，也有返回（reverse）与虚线箭头
@@ -119,17 +122,80 @@ describe('ExecutionModeGuide 执行方式对比时序图与建议', () => {
         expect(arrow.style.getPropertyValue('--line-inset')).toMatch(/calc\(100% \/ (2|4|6) - [\d.]+px\)/)
         expect(label.length).toBeGreaterThan(0)
       }
-      // 本弹窗所有消息箭头都跨 2 列：内缩应为 calc(100% / 4 - 3.0000px)
+      // 按箭头跨列数 k 计算期望内缩：calc(100% / (2k) - (6 - 6/k)px)
       for (const arrow of arrows) {
-        expect(arrow.style.getPropertyValue('--line-inset')).toBe('calc(100% / 4 - 3.0000px)')
+        const [start, end] = arrow.style.gridColumn.split('/').map((v) => Number(v.trim()))
+        const k = end - start
+        const expected = `calc(100% / ${2 * k} - ${(6 - 6 / k).toFixed(4)}px)`
+        expect(arrow.style.getPropertyValue('--line-inset')).toBe(expected)
       }
     }
     // 生命线位置也按角色列中心计算（gap 4px）
     const lifelines = Array.from(dialog.querySelectorAll('.seq-lifeline')) as HTMLElement[]
-    expect(lifelines.length).toBe(3 + 4)
+    expect(lifelines.length).toBe(4 + 4)
     for (const ll of lifelines) {
       expect(ll.style.left).toMatch(/^calc\(/)
     }
+    ;(dialog.querySelector('[data-testid="execution-mode-guide-close"]') as HTMLElement).click()
+    await nextTick()
+  })
+
+  it('平台托管卡片展示执行者列并标注不参与/未激活，执行者模式卡片执行者保持激活', async () => {
+    const wrapper = mountGuide('platform')
+    const dialog = await openGuide(wrapper)
+    const pCard = dialog.querySelector('[data-testid="execution-mode-card-platform"]') as HTMLElement
+    const eCard = dialog.querySelector('[data-testid="execution-mode-card-executor"]') as HTMLElement
+
+    // 两张卡片角色列一致且顺序相同
+    const pActors = Array.from(pCard.querySelectorAll('.seq-actor')) as HTMLElement[]
+    const eActors = Array.from(eCard.querySelectorAll('.seq-actor')) as HTMLElement[]
+    expect(pActors.map((a) => a.dataset.actor)).toEqual(['协调者', '平台', '执行者', '远端训练'])
+    expect(eActors.map((a) => a.dataset.actor)).toEqual(['协调者', '平台', '执行者', '远端训练'])
+
+    // 平台托管：执行者列灰显/不参与，并有未唤醒说明块
+    const pExecutorActor = pActors.find((a) => a.dataset.actor === '执行者')!
+    expect(pExecutorActor.classList.contains('is-inactive')).toBe(true)
+    expect(pExecutorActor.classList.contains('is-agent')).toBe(false)
+    expect(pExecutorActor.textContent).toContain('执行者（不参与）')
+    const inactiveNote = pCard.querySelector('[data-testid="platform-executor-inactive"]') as HTMLElement
+    expect(inactiveNote).not.toBeNull()
+    expect(inactiveNote.textContent).toContain('不参与')
+    expect(pCard.querySelectorAll('.seq-lifeline.is-inactive').length).toBe(1)
+    // 平台托管时间线不含执行者发起/接收的动作
+    for (const label of Array.from(pCard.querySelectorAll('.seq-arrow-label'))) {
+      expect(label.textContent || '').not.toContain('执行者')
+    }
+    for (const self of Array.from(pCard.querySelectorAll('.seq-self'))) {
+      expect(self.textContent || '').not.toContain('执行者')
+    }
+    expect(pCard.textContent).toContain('执行者不介入')
+    expect(pCard.textContent).toContain('执行者不接管')
+    expect(pCard.querySelector('[data-testid="platform-mode-desc"]')!.textContent).toContain('执行者不介入')
+
+    // 执行者模式：执行者列激活（紫色），无未激活标注
+    const eExecutorActor = eActors.find((a) => a.dataset.actor === '执行者')!
+    expect(eExecutorActor.classList.contains('is-agent')).toBe(true)
+    expect(eExecutorActor.classList.contains('is-inactive')).toBe(false)
+    expect(eExecutorActor.textContent).not.toContain('不参与')
+    expect(eCard.querySelector('[data-testid="platform-executor-inactive"]')).toBeNull()
+    expect(eCard.querySelectorAll('.seq-lifeline.is-inactive').length).toBe(0)
+    expect(eCard.textContent).toContain('执行者 Agent 接管')
+
+    // 底部选择建议补充核心差异说明
+    const advice = dialog.querySelector('[data-testid="execution-mode-guide-advice"]') as HTMLElement
+    expect(advice.textContent).toContain('核心差异')
+    expect(advice.textContent).toContain('没有执行者角色参与')
+    ;(dialog.querySelector('[data-testid="execution-mode-guide-close"]') as HTMLElement).click()
+    await nextTick()
+  })
+
+  it('弹窗尺寸放大：宽度上限 1240px，卡片最小列宽允许 1240 宽下左右并排', async () => {
+    const wrapper = mountGuide('platform')
+    const dialog = await openGuide(wrapper)
+    expect(dialog.querySelector('.exec-guide-modal')).not.toBeNull()
+    const source = readFileSync(resolve(process.cwd(), 'src/components/ExecutionModeGuide.vue'), 'utf8')
+    expect(source).toContain('width: min(1240px, 100%)')
+    expect(source).toContain('minmax(min(100%, 480px), 1fr)')
     ;(dialog.querySelector('[data-testid="execution-mode-guide-close"]') as HTMLElement).click()
     await nextTick()
   })

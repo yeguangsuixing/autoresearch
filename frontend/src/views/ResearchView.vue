@@ -1987,6 +1987,7 @@ async function changeConcurrency(delta: number, device?: string) {
     await loadGraph()
   } catch (e) {
     error.value = errText(e)
+    ElMessage.error(errText(e))
   } finally {
     busy.value = false
   }

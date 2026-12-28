@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 import ExecutionModeGuide from './ExecutionModeGuide.vue'
+import { ElMessage } from 'element-plus/es/components/message/index'
 import { ElDropdown, ElDropdownMenu, ElDropdownItem } from 'element-plus/es/components/dropdown/index'
 import 'element-plus/theme-chalk/el-dropdown.css'
 import 'element-plus/theme-chalk/el-dropdown-menu.css'
@@ -74,16 +75,28 @@ const tailSlotFrozen = computed(
 )
 const canDecrease = computed(() => !tailSlotFrozen.value && props.goal.n > minSlots.value)
 
-const concurrencyDecreaseTitle = computed(() => {
+/** 当前不能减少槽位/并发的原因；可减少时为空字符串 */
+const decreaseBlockReason = computed(() => {
   if (tailSlotFrozen.value) return '末尾槽位已冻结，请先解冻后再减少'
   if (props.goal.n <= minSlots.value) {
-    return gpusPerExperiment.value > 1 ? `至少保留 ${minSlots.value} 个槽位` : (hasGpuSlot.value ? concurrencyDecreaseTitleBase.value : '减少并发')
+    return gpusPerExperiment.value > 1 ? `至少保留 ${minSlots.value} 个槽位` : '至少保留 1 个槽位'
   }
-  return concurrencyDecreaseTitleBase.value
+  return ''
 })
+const concurrencyDecreaseTitle = computed(() => decreaseBlockReason.value || concurrencyDecreaseTitleBase.value)
 const concurrencyDecreaseTitleBase = computed(() =>
   hasGpuSlot.value ? '减少槽位（仅移除末尾空闲槽位，运行中会被拒绝）' : '减少并发',
 )
+
+/** 减号点击：不可减少时不禁用按钮，而是用系统 toast 说明原因（原生 disabled 会吞掉点击） */
+function onDecreaseClick() {
+  if (props.busy) return
+  if (!canDecrease.value) {
+    ElMessage.warning(`无法减少${concurrencyWord.value}：${decreaseBlockReason.value}`)
+    return
+  }
+  emit('adjust', -1)
+}
 
 /** 后端返回了可选设备（CPU 与 GPU 混合列表）时，加号改为下拉选择具体设备；空数组时退回旧版直接加号 */
 const useDevicePicker = computed(() => props.slotOptions.length > 0)
@@ -188,46 +201,50 @@ const rows = computed(() => {
           trigger-test-id="goal-execution-mode-guide"
           trigger-label="对比图"
         />
-        <span class="muted" data-testid="concurrency-label">{{ concurrencyWord }}</span>
-        <span class="stepper" role="group" :aria-label="concurrencyWord + '控制'">
-          <button
-            class="icon-btn"
-            type="button"
-            data-testid="concurrency-minus"
-            :disabled="busy || !canDecrease"
-            :title="concurrencyDecreaseTitle"
-            :aria-label="concurrencyDecreaseTitle"
-            @click="emit('adjust', -1)"
-          >
-            <svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true"><path fill="currentColor" d="M3 7.25h10v1.5H3z" /></svg>
-          </button>
-          <b data-testid="concurrency-value">{{ goal.n }}</b>
-          <el-dropdown
-            v-if="useDevicePicker"
-            trigger="click"
-            :disabled="busy"
-            @command="onPickSlot"
-          >
-            <button class="icon-btn" type="button" data-testid="concurrency-plus" :disabled="busy" :title="concurrencyIncreaseTitle" :aria-label="concurrencyIncreaseTitle">
+        <span class="slot-stepper-group">
+          <span class="muted" data-testid="concurrency-label">{{ concurrencyWord }}</span>
+          <span class="stepper" role="group" :aria-label="concurrencyWord + '控制'">
+            <button
+              class="icon-btn"
+              :class="{ 'is-disabled': !canDecrease }"
+              type="button"
+              data-testid="concurrency-minus"
+              :disabled="busy"
+              :aria-disabled="!canDecrease ? 'true' : undefined"
+              :title="concurrencyDecreaseTitle"
+              :aria-label="concurrencyDecreaseTitle"
+              @click="onDecreaseClick"
+            >
+              <svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true"><path fill="currentColor" d="M3 7.25h10v1.5H3z" /></svg>
+            </button>
+            <b data-testid="concurrency-value">{{ goal.n }}</b>
+            <el-dropdown
+              v-if="useDevicePicker"
+              trigger="click"
+              :disabled="busy"
+              @command="onPickSlot"
+            >
+              <button class="icon-btn" type="button" data-testid="concurrency-plus" :disabled="busy" :title="concurrencyIncreaseTitle" :aria-label="concurrencyIncreaseTitle">
+                <svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true"><path fill="currentColor" d="M7.25 3h1.5v4.25H13v1.5H8.75V13h-1.5V8.75H3v-1.5h4.25z" /></svg>
+              </button>
+              <template #dropdown>
+                <el-dropdown-menu data-testid="concurrency-gpu-menu">
+                  <el-dropdown-item
+                    v-for="opt in sortedSlotOptions"
+                    :key="opt.device"
+                    :command="opt.device"
+                    :data-testid="slotOptionTestId(opt)"
+                  >
+                    <span class="slot-choice-label">{{ opt.label }}</span>
+                    <span class="slot-choice-count">当前 {{ opt.slots }} 槽</span>
+                  </el-dropdown-item>
+                </el-dropdown-menu>
+              </template>
+            </el-dropdown>
+            <button v-else class="icon-btn" type="button" data-testid="concurrency-plus" :disabled="busy" :title="concurrencyIncreaseTitle" :aria-label="concurrencyIncreaseTitle" @click="emit('adjust', 1)">
               <svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true"><path fill="currentColor" d="M7.25 3h1.5v4.25H13v1.5H8.75V13h-1.5V8.75H3v-1.5h4.25z" /></svg>
             </button>
-            <template #dropdown>
-              <el-dropdown-menu data-testid="concurrency-gpu-menu">
-                <el-dropdown-item
-                  v-for="opt in sortedSlotOptions"
-                  :key="opt.device"
-                  :command="opt.device"
-                  :data-testid="slotOptionTestId(opt)"
-                >
-                  <span class="slot-choice-label">{{ opt.label }}</span>
-                  <span class="slot-choice-count">当前 {{ opt.slots }} 槽</span>
-                </el-dropdown-item>
-              </el-dropdown-menu>
-            </template>
-          </el-dropdown>
-          <button v-else class="icon-btn" type="button" data-testid="concurrency-plus" :disabled="busy" :title="concurrencyIncreaseTitle" :aria-label="concurrencyIncreaseTitle" @click="emit('adjust', 1)">
-            <svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true"><path fill="currentColor" d="M7.25 3h1.5v4.25H13v1.5H8.75V13h-1.5V8.75H3v-1.5h4.25z" /></svg>
-          </button>
+          </span>
         </span>
       </div>
     </div>
@@ -282,16 +299,49 @@ const rows = computed(() => {
 <style scoped>
 .slot-panel-head {
   display: flex;
-  align-items: center;
-  justify-content: space-between;
-  flex-wrap: wrap;
-  gap: 8px 12px;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 8px;
   margin-bottom: 10px;
 }
 .slot-panel-head h3 { margin: 0; }
-.slot-gpu-per { display: inline-flex; align-items: center; gap: 4px; font-size: 12px; }
-.slot-gpu-per select { padding: 2px 4px; border: 1px solid #dce5ef; border-radius: 6px; background: #fff; font: inherit; }
-.slot-stepper-bar { gap: 6px; }
+.slot-stepper-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 14px;
+  padding: 6px 10px;
+  border: 1px solid #e3ebf5;
+  border-radius: 8px;
+  background: #f8fbff;
+}
+.slot-gpu-per,
+.slot-exec-mode {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex: none;
+  font-size: 12px;
+  white-space: nowrap;
+}
+.slot-gpu-per select,
+.slot-exec-mode select {
+  height: 26px;
+  padding: 2px 6px;
+  border: 1px solid #dce5ef;
+  border-radius: 6px;
+  background: #fff;
+  font: inherit;
+  font-size: 12px;
+}
+.slot-stepper-bar :deep(.exec-guide-trigger-wrap) { flex: none; }
+.slot-stepper-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+  white-space: nowrap;
+}
 .slot-history-hint { font-size: 12px; }
 .icon-btn {
   display: inline-flex;
@@ -307,12 +357,13 @@ const rows = computed(() => {
   line-height: 0;
   cursor: pointer;
 }
-.icon-btn:hover:not(:disabled) {
+.icon-btn:hover:not(:disabled):not(.is-disabled) {
   border-color: #b9cdf0;
   background: #f7faff;
   color: #2455cc;
 }
 .icon-btn:disabled { opacity: .5; cursor: default; }
+.icon-btn.is-disabled { opacity: .5; color: #b7c2d0; cursor: not-allowed; }
 .stepper { display: inline-flex; align-items: center; gap: 4px; }
 .stepper b { min-width: 18px; text-align: center; font-size: 13px; }
 .slot-choice-label { font-size: 13px; }

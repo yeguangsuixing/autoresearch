@@ -1,6 +1,10 @@
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises, mount } from '@vue/test-utils'
 import { nextTick } from 'vue'
+
+vi.mock('element-plus/es/components/message/index', async () => (await import('./helpers/elementPlusMessageMock')).elementPlusMessageMock())
+
+import { ElMessage } from 'element-plus/es/components/message/index'
 import GoalSlotPanel from '../src/components/GoalSlotPanel.vue'
 
 function render(
@@ -47,6 +51,10 @@ async function pickSlot(testid: string) {
   el.dispatchEvent(new MouseEvent('click', { bubbles: true }))
   await flushPromises()
 }
+
+beforeEach(() => {
+  vi.clearAllMocks()
+})
 
 afterEach(() => {
   document.body.innerHTML = ''
@@ -115,17 +123,33 @@ describe('GoalSlotPanel', () => {
     expect(wrapper.emitted('adjust')?.[1]).toEqual([-1])
   })
 
-  it('GPU 目标（slots 非空）标签为「槽位」，n<=1 时减号禁用', async () => {
+  it('GPU 目标（slots 非空）标签为「槽位」，n<=1 时减号可点击但提示至少保留 1 个槽位', async () => {
     const wrapper = render({ n: 1, slots: ['GPU 0'] })
     expect(wrapper.find('[data-testid="concurrency-label"]').text()).toBe('槽位')
     const minus = wrapper.find('[data-testid="concurrency-minus"]')
     const plus = wrapper.find('[data-testid="concurrency-plus"]')
-    expect(minus.attributes('disabled')).toBeDefined()
-    expect(minus.attributes('aria-label')).toBe('减少槽位（仅移除末尾空闲槽位，运行中会被拒绝）')
+    expect(minus.attributes('disabled')).toBeUndefined()
+    expect(minus.attributes('aria-disabled')).toBe('true')
+    expect(minus.classes()).toContain('is-disabled')
+    expect(minus.attributes('aria-label')).toBe('至少保留 1 个槽位')
     expect(plus.attributes('aria-label')).toBe('增加槽位（优先使用未占用 GPU）')
     expect(plus.attributes('disabled')).toBeUndefined()
+    await minus.trigger('click')
+    expect(wrapper.emitted('adjust')).toBeUndefined()
+    expect(ElMessage.warning).toHaveBeenCalledWith('无法减少槽位：至少保留 1 个槽位')
     await plus.trigger('click')
     expect(wrapper.emitted('adjust')?.[0]).toEqual([1])
+  })
+
+  it('纯 CPU 目标 n<=1 时减号可点击，点击弹出至少保留 1 个槽位的 toast 且不 emit adjust', async () => {
+    const wrapper = render({ n: 1, slots: null })
+    const minus = wrapper.find('[data-testid="concurrency-minus"]')
+    expect(minus.attributes('disabled')).toBeUndefined()
+    expect(minus.attributes('aria-disabled')).toBe('true')
+    expect(minus.attributes('title')).toBe('至少保留 1 个槽位')
+    await minus.trigger('click')
+    expect(wrapper.emitted('adjust')).toBeUndefined()
+    expect(ElMessage.warning).toHaveBeenCalledWith('无法减少并发：至少保留 1 个槽位')
   })
 
   it('busy 时减号与加号均禁用且不触发 adjust', async () => {
@@ -231,12 +255,17 @@ describe('GoalSlotPanel', () => {
     expect(wrapper.find('[data-testid="concurrency-gpu-menu"]').exists()).toBe(false)
   })
 
-  it('有 slotOptions 且 n<=1 时减号仍禁用；busy 时下拉加号禁用', async () => {
+  it('有 slotOptions 且 n<=1 时减号可点击但被弱化；busy 时下拉加号禁用', async () => {
     const wrapper = render(
       { n: 1, slots: ['CPU'] },
       { slotOptions: MIXED_OPTIONS },
     )
-    expect(wrapper.find('[data-testid="concurrency-minus"]').attributes('disabled')).toBeDefined()
+    const minus = wrapper.find('[data-testid="concurrency-minus"]')
+    expect(minus.attributes('disabled')).toBeUndefined()
+    expect(minus.attributes('aria-disabled')).toBe('true')
+    await minus.trigger('click')
+    expect(wrapper.emitted('adjust')).toBeUndefined()
+    expect(ElMessage.warning).toHaveBeenCalledWith('无法减少并发：至少保留 1 个槽位')
     await wrapper.setProps({ busy: true })
     expect(wrapper.find('[data-testid="concurrency-plus"]').attributes('disabled')).toBeDefined()
     await wrapper.find('[data-testid="concurrency-plus"]').trigger('click')
@@ -282,21 +311,24 @@ describe('GoalSlotPanel', () => {
     expect(wrapper.emitted('adjust')?.[1]).toEqual([1])
   })
 
-  it('末尾槽位被冻结时减号禁用并提示，加号仍可用', async () => {
+  it('末尾槽位被冻结时减号可点击但弱化，点击弹出 toast 且不 emit adjust，加号仍可用', async () => {
     const wrapper = render({ n: 3, slots: ['GPU 0', 'GPU 1', 'GPU 0'], held: [3] })
     const minus = wrapper.find('[data-testid="concurrency-minus"]')
     const plus = wrapper.find('[data-testid="concurrency-plus"]')
-    expect(minus.attributes('disabled')).toBeDefined()
+    expect(minus.attributes('disabled')).toBeUndefined()
+    expect(minus.attributes('aria-disabled')).toBe('true')
+    expect(minus.classes()).toContain('is-disabled')
     expect(minus.attributes('title')).toBe('末尾槽位已冻结，请先解冻后再减少')
     expect(minus.attributes('aria-label')).toBe('末尾槽位已冻结，请先解冻后再减少')
     expect(plus.attributes('disabled')).toBeUndefined()
     await minus.trigger('click')
     expect(wrapper.emitted('adjust')).toBeUndefined()
+    expect(ElMessage.warning).toHaveBeenCalledWith('无法减少槽位：末尾槽位已冻结，请先解冻后再减少')
     await plus.trigger('click')
     expect(wrapper.emitted('adjust')?.[0]).toEqual([1])
   })
 
-  it('每实验多 GPU 时槽位数不能减到低于每实验 GPU 数', () => {
+  it('每实验多 GPU 时槽位数不能减到低于每实验 GPU 数，点击减号弹出 toast', async () => {
     const wrapper = render({
       n: 2,
       slots: ['GPU 0', 'GPU 1'],
@@ -305,9 +337,22 @@ describe('GoalSlotPanel', () => {
       held: [],
     })
     const minus = wrapper.find('[data-testid="concurrency-minus"]')
-    expect(minus.attributes('disabled')).toBeDefined()
+    expect(minus.attributes('disabled')).toBeUndefined()
+    expect(minus.attributes('aria-disabled')).toBe('true')
     expect(minus.attributes('title')).toBe('至少保留 2 个槽位')
+    await minus.trigger('click')
+    expect(wrapper.emitted('adjust')).toBeUndefined()
+    expect(ElMessage.warning).toHaveBeenCalledWith('无法减少槽位：至少保留 2 个槽位')
     expect(wrapper.find('[data-testid="concurrency-plus"]').attributes('disabled')).toBeUndefined()
+  })
+
+  it('busy 时减号原生禁用，点击不弹 toast 也不 emit adjust', async () => {
+    const wrapper = render({ n: 3, slots: null }, { busy: true })
+    const minus = wrapper.find('[data-testid="concurrency-minus"]')
+    expect(minus.attributes('disabled')).toBeDefined()
+    await minus.trigger('click')
+    expect(wrapper.emitted('adjust')).toBeUndefined()
+    expect(ElMessage.warning).not.toHaveBeenCalled()
   })
 
   it('历史目标（已终止等）显示步进器与历史提示，但隐藏每实验 GPU 数 / 执行方式 / 冻结解冻按钮', () => {

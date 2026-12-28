@@ -21,6 +21,7 @@ vi.mock('vue-router', () => ({
   useRouter: () => ({ push: vi.fn() }),
 }))
 
+import { ElMessage } from 'element-plus/es/components/message/index'
 import { api } from '../src/api/client'
 import ResearchView from '../src/views/ResearchView.vue'
 
@@ -166,10 +167,16 @@ describe('目标详情页并发/槽位步进器', () => {  it('CPU 目标显示�
     expect(wrapper.find('[data-testid="concurrency-value"]').text()).toBe('1')
     const minus = wrapper.find('[data-testid="concurrency-minus"]')
     const plus = wrapper.find('[data-testid="concurrency-plus"]')
-    expect(minus.attributes('disabled')).toBeDefined()
-    expect(minus.attributes('aria-label')).toBe('减少槽位（仅移除末尾空闲槽位，运行中会被拒绝）')
+    expect(minus.attributes('disabled')).toBeUndefined()
+    expect(minus.attributes('aria-disabled')).toBe('true')
+    expect(minus.attributes('aria-label')).toBe('至少保留 1 个槽位')
     expect(plus.attributes('aria-label')).toBe('增加槽位（优先使用未占用 GPU）')
     expect(plus.attributes('disabled')).toBeUndefined()
+
+    await minus.trigger('click')
+    await flushPromises()
+    expect(api.patch).not.toHaveBeenCalled()
+    expect(ElMessage.warning).toHaveBeenCalledWith('无法减少槽位：至少保留 1 个槽位')
 
     await plus.trigger('click')
     await flushPromises()
@@ -179,13 +186,19 @@ describe('目标详情页并发/槽位步进器', () => {  it('CPU 目标显示�
     wrapper.unmount()
   })
 
-  it('n=1 时减少按钮禁用（CPU 目标）', async () => {
+  it('n=1 时减少按钮可点击但弱化，点击弹出 toast（CPU 目标）', async () => {
     const wrapper = mountView(goalDetail({ n: 1, slots: null }))
     await flushPromises()
 
     expectStepperInSlotPanel(wrapper)
     expectNoStepperInTopRow(wrapper)
-    expect(wrapper.find('[data-testid="concurrency-minus"]').attributes('disabled')).toBeDefined()
+    const minus = wrapper.find('[data-testid="concurrency-minus"]')
+    expect(minus.attributes('disabled')).toBeUndefined()
+    expect(minus.attributes('aria-disabled')).toBe('true')
+    await minus.trigger('click')
+    await flushPromises()
+    expect(api.patch).not.toHaveBeenCalled()
+    expect(ElMessage.warning).toHaveBeenCalledWith('无法减少并发：至少保留 1 个槽位')
     expect(wrapper.find('[data-testid="concurrency-plus"]').attributes('disabled')).toBeUndefined()
     wrapper.unmount()
   })
@@ -374,8 +387,12 @@ describe('目标详情页并发/槽位步进器', () => {  it('CPU 目标显示�
     await flushPromises()
     expectStepperInSlotPanel(tailFrozen)
     const minus2 = tailFrozen.find('[data-testid="concurrency-minus"]')
-    expect(minus2.attributes('disabled')).toBeDefined()
+    expect(minus2.attributes('disabled')).toBeUndefined()
+    expect(minus2.attributes('aria-disabled')).toBe('true')
     expect(minus2.attributes('title')).toBe('末尾槽位已冻结，请先解冻后再减少')
+    await minus2.trigger('click')
+    await flushPromises()
+    expect(ElMessage.warning).toHaveBeenCalledWith('无法减少并发：末尾槽位已冻结，请先解冻后再减少')
     expect(tailFrozen.find('[data-testid="concurrency-plus"]').attributes('disabled')).toBeUndefined()
     tailFrozen.unmount()
   })

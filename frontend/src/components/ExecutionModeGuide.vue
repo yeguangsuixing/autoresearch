@@ -24,7 +24,8 @@ type SeqStep =
 type Seq = { actors: string[]; steps: SeqStep[] }
 
 const PLATFORM_SEQ: Seq = {
-  actors: ['协调者', '平台', '远端训练'],
+  // 与执行者模式保持相同的 4 列角色，便于左右对照；其中「执行者」列灰显表示不参与
+  actors: ['协调者', '平台', '执行者', '远端训练'],
   steps: [
     { kind: 'msg', from: '协调者', to: '平台', text: '派发实验（快照 execution_mode=platform）', tone: 'platform' },
     { kind: 'msg', from: '平台', to: '远端训练', text: '提交训练命令，开始轮询状态/指标/日志', tone: 'platform' },
@@ -51,6 +52,15 @@ const EXECUTOR_SEQ: Seq = {
 function actorIndex(seq: Seq, name: string): number {
   const i = seq.actors.indexOf(name)
   return i < 0 ? 0 : i
+}
+
+/** 平台托管模式下「执行者」列仅作对照展示，不参与流程（灰显/未激活） */
+function isInactiveActor(seq: Seq, name: string): boolean {
+  return seq === PLATFORM_SEQ && name === '执行者'
+}
+
+function actorLabel(seq: Seq, name: string): string {
+  return isInactiveActor(seq, name) ? `${name}（不参与）` : name
 }
 
 function spanCols(seq: Seq, from: string, to: string): { lo: number; hi: number; reverse: boolean } {
@@ -140,6 +150,12 @@ const activeLabel = computed(() => (props.mode === 'executor' ? '执行者 Agent
             </button>
           </header>
 
+          <div class="exec-legend" aria-hidden="true">
+            <span class="exec-legend-item"><i class="swatch swatch-shared" />共同角色</span>
+            <span class="exec-legend-item"><i class="swatch swatch-agent" />执行者 Agent（仅执行者模式参与）</span>
+            <span class="exec-legend-item"><i class="swatch swatch-inactive" />执行者未激活（平台托管不参与）</span>
+          </div>
+
           <div class="exec-guide-grid">
             <!-- 平台托管 -->
             <section
@@ -150,20 +166,40 @@ const activeLabel = computed(() => (props.mode === 'executor' ? '执行者 Agent
               <header class="exec-card-head">
                 <span class="exec-card-title">平台托管（默认）</span>
                 <span v-if="mode === 'platform'" class="exec-badge">当前选择</span>
-                <span class="exec-card-tag">训练结束后由平台自动评估并收口</span>
+                <span class="exec-card-tag">执行者不接管，全程由平台自动完成</span>
               </header>
+              <p class="exec-mode-desc" data-testid="platform-mode-desc">
+                平台托管：执行者不介入；由平台提交训练、轮询状态/指标/日志，训练结束后自动评估 checkpoint、收口并补位。
+              </p>
               <div class="seq" :style="{ '--cols': PLATFORM_SEQ.actors.length }">
                 <div class="seq-head">
-                  <span v-for="a in PLATFORM_SEQ.actors" :key="'pa-' + a" class="seq-actor">{{ a }}</span>
+                  <span
+                    v-for="a in PLATFORM_SEQ.actors"
+                    :key="'pa-' + a"
+                    class="seq-actor"
+                    :class="{ 'is-inactive': isInactiveActor(PLATFORM_SEQ, a) }"
+                    :data-actor="a"
+                  >{{ actorLabel(PLATFORM_SEQ, a) }}</span>
                 </div>
                 <div class="seq-canvas">
                   <i
                     v-for="(a, i) in PLATFORM_SEQ.actors"
                     :key="'pl-' + a"
                     class="seq-lifeline"
+                    :class="{ 'is-inactive': isInactiveActor(PLATFORM_SEQ, a) }"
                     :style="{ left: lifelineLeft(PLATFORM_SEQ, i) }"
                     aria-hidden="true"
                   />
+                  <div
+                    class="seq-row seq-inactive-row"
+                    :style="{ gridTemplateColumns: `repeat(${PLATFORM_SEQ.actors.length}, minmax(0, 1fr))` }"
+                  >
+                    <div
+                      class="seq-inactive"
+                      data-testid="platform-executor-inactive"
+                      :style="{ gridColumn: `${actorIndex(PLATFORM_SEQ, '执行者') + 1}` }"
+                    >未唤醒 · 不参与</div>
+                  </div>
                   <template v-for="(s, i) in PLATFORM_SEQ.steps" :key="'ps-' + i">
                     <div
                       v-if="s.kind === 'msg'"
@@ -212,9 +248,18 @@ const activeLabel = computed(() => (props.mode === 'executor' ? '执行者 Agent
                 <span v-if="mode === 'executor'" class="exec-badge">当前选择</span>
                 <span class="exec-card-tag">训练/评估由执行者 Agent 接管并决定收口</span>
               </header>
+              <p class="exec-mode-desc" data-testid="executor-mode-desc">
+                执行者模式：训练提交后唤醒执行者 Agent 并保持会话；由执行者查询状态/日志/指标、挑选 checkpoint 评估并决定收口。
+              </p>
               <div class="seq" :style="{ '--cols': EXECUTOR_SEQ.actors.length }">
                 <div class="seq-head">
-                  <span v-for="a in EXECUTOR_SEQ.actors" :key="'ea-' + a" class="seq-actor" :class="{ 'is-agent': a === '执行者' }">{{ a }}</span>
+                  <span
+                    v-for="a in EXECUTOR_SEQ.actors"
+                    :key="'ea-' + a"
+                    class="seq-actor"
+                    :class="{ 'is-agent': a === '执行者' }"
+                    :data-actor="a"
+                  >{{ a }}</span>
                 </div>
                 <div class="seq-canvas">
                   <i
@@ -263,7 +308,7 @@ const activeLabel = computed(() => (props.mode === 'executor' ? '执行者 Agent
           </div>
 
           <footer class="exec-guide-foot" data-testid="execution-mode-guide-advice">
-            <p><b>怎么选：</b>拿不准就先用「平台托管」；当实验需要执行者根据训练日志/指标做判断、或要自己挑 checkpoint 与写实施总结时，切到「执行者 Agent 监督」。</p>
+            <p><b>怎么选：</b>拿不准就先用「平台托管」；当实验需要执行者根据训练日志/指标做判断、或要自己挑 checkpoint 与写实施总结时，切到「执行者 Agent 监督」。核心差异：平台托管没有执行者角色参与、逻辑固定；执行者模式由执行者 Agent 根据日志/指标/checkpoint 做判断。</p>
             <p class="muted">两种模式下平台都持续轮询训练状态、日志与指标，并在执行者未及时收口时兜底收口；切换后只对之后派发的实验生效。</p>
           </footer>
         </div>
@@ -297,13 +342,13 @@ const activeLabel = computed(() => (props.mode === 'executor' ? '执行者 Agent
   display: flex;
   align-items: flex-start;
   justify-content: center;
-  padding: 36px 16px;
+  padding: 28px 16px;
   overflow-y: auto;
   background: rgba(15, 30, 52, .45);
 }
 .exec-guide-modal {
-  width: min(1080px, 100%);
-  padding: 16px 18px 14px;
+  width: min(1240px, 100%);
+  padding: 18px 22px 16px;
   border-radius: 14px;
   background: #fff;
   box-shadow: 0 24px 64px rgba(15, 35, 70, .28);
@@ -317,27 +362,48 @@ const activeLabel = computed(() => (props.mode === 'executor' ? '执行者 Agent
   gap: 12px;
   margin-bottom: 10px;
 }
-.exec-guide-head h3 { margin: 0 0 4px; font-size: 16px; }
-.exec-guide-sub { margin: 0; font-size: 12px; color: #5c708a; }
+.exec-guide-head h3 { margin: 0 0 5px; font-size: 18px; }
+.exec-guide-sub { margin: 0; font-size: 13px; color: #5c708a; }
 .exec-guide-close {
   flex: none;
-  padding: 3px 12px;
+  padding: 4px 14px;
   border: 1px solid #d5e0ef;
   border-radius: 7px;
   background: #fff;
   color: #33475f;
-  font-size: 12px;
+  font-size: 13px;
   cursor: pointer;
 }
 .exec-guide-close:hover { background: #f4f8ff; border-color: #b9cdf0; }
 
+.exec-legend {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 16px;
+  margin: 0 0 10px;
+  font-size: 12px;
+  color: #5c708a;
+}
+.exec-legend-item { display: inline-flex; align-items: center; gap: 5px; }
+.exec-legend .swatch {
+  display: inline-block;
+  width: 12px;
+  height: 12px;
+  border-radius: 3px;
+  border: 1px solid #c9dbf7;
+  background: #eef4ff;
+}
+.exec-legend .swatch-agent { border-color: #d6c2f2; background: #f3ecff; }
+.exec-legend .swatch-inactive { border-style: dashed; border-color: #cfd8e4; background: #f4f6f9; }
+
 .exec-guide-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(min(100%, 420px), 1fr));
-  gap: 12px;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 480px), 1fr));
+  gap: 14px;
 }
 .exec-card {
-  padding: 10px 12px;
+  padding: 12px 14px;
   border: 1px solid #e0e8f3;
   border-radius: 10px;
   background: #fff;
@@ -354,18 +420,27 @@ const activeLabel = computed(() => (props.mode === 'executor' ? '执行者 Agent
   flex-wrap: wrap;
   margin-bottom: 8px;
 }
-.exec-card-title { font-weight: 600; font-size: 13px; color: #17304f; }
+.exec-card-title { font-weight: 600; font-size: 14.5px; color: #17304f; }
 .exec-badge {
-  padding: 0 7px;
+  padding: 0 8px;
   border-radius: 999px;
   background: #2455cc;
   color: #fff;
-  font-size: 10.5px;
+  font-size: 11.5px;
   line-height: 1.8;
 }
-.exec-card-tag { width: 100%; font-size: 11px; color: #6b7f97; }
+.exec-card-tag { width: 100%; font-size: 12px; color: #6b7f97; }
+.exec-mode-desc {
+  margin: 0 0 8px;
+  padding: 5px 8px;
+  border-radius: 6px;
+  background: #f4f7fb;
+  color: #3b506a;
+  font-size: 12px;
+  line-height: 1.5;
+}
 
-.seq { --cols: 3; }
+.seq { --cols: 4; }
 .seq-head {
   display: grid;
   grid-template-columns: repeat(var(--cols), minmax(0, 1fr));
@@ -378,7 +453,7 @@ const activeLabel = computed(() => (props.mode === 'executor' ? '执行者 Agent
   border-radius: 6px;
   background: #eef4ff;
   color: #1b3558;
-  font-size: 11px;
+  font-size: 12px;
   font-weight: 600;
   text-align: center;
   white-space: nowrap;
@@ -386,6 +461,13 @@ const activeLabel = computed(() => (props.mode === 'executor' ? '执行者 Agent
   text-overflow: ellipsis;
 }
 .seq-actor.is-agent { background: #f3ecff; border-color: #d6c2f2; color: #4c2b7f; }
+.seq-actor.is-inactive {
+  border-style: dashed;
+  border-color: #cfd8e4;
+  background: #f4f6f9;
+  color: #8a97a8;
+  font-weight: 500;
+}
 .seq-canvas { position: relative; padding: 4px 0 2px; }
 .seq-lifeline {
   position: absolute;
@@ -394,12 +476,30 @@ const activeLabel = computed(() => (props.mode === 'executor' ? '执行者 Agent
   width: 0;
   border-left: 1px dashed #cbd8ea;
 }
+.seq-lifeline.is-inactive {
+  border-left: 1px dotted #dfe5ee;
+  opacity: .75;
+}
 .seq-row {
   position: relative;
   display: grid;
   gap: 4px;
   align-items: start;
-  margin: 4px 0;
+  margin: 5px 0;
+}
+.seq-inactive-row { margin: 4px 0 8px; }
+.seq-inactive {
+  padding: 3px 4px;
+  border: 1px dashed #cfd8e4;
+  border-radius: 6px;
+  background: #f7f9fc;
+  color: #8a97a8;
+  font-size: 11px;
+  line-height: 1.4;
+  text-align: center;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .seq-arrow {
   display: flex;
@@ -415,8 +515,8 @@ const activeLabel = computed(() => (props.mode === 'executor' ? '执行者 Agent
   background: #fff;
   border: 1px solid #dfe7f2;
   color: #243a56;
-  font-size: 10.5px;
-  line-height: 1.4;
+  font-size: 11.5px;
+  line-height: 1.45;
   text-align: center;
   overflow-wrap: anywhere;
 }
@@ -464,12 +564,12 @@ const activeLabel = computed(() => (props.mode === 'executor' ? '执行者 Agent
   border-radius: 6px;
   background: #fff;
   color: #243a56;
-  font-size: 10.5px;
-  line-height: 1.45;
+  font-size: 11.5px;
+  line-height: 1.5;
   text-align: left;
   overflow-wrap: anywhere;
 }
-.seq-self b { font-size: 10.5px; color: #2455cc; }
+.seq-self b { font-size: 11.5px; color: #2455cc; }
 .seq-self.tone-agent { border-color: #e2d3f4; background: #faf6ff; }
 .seq-self.tone-agent b { color: #6a3fa3; }
 
@@ -478,20 +578,20 @@ const activeLabel = computed(() => (props.mode === 'executor' ? '执行者 Agent
   padding: 7px 9px;
   border-radius: 8px;
   background: #f6f9fd;
-  font-size: 11.5px;
-  line-height: 1.55;
+  font-size: 12.5px;
+  line-height: 1.6;
   color: #33475f;
 }
 .exec-guide-foot {
-  margin-top: 12px;
-  padding: 9px 11px;
+  margin-top: 14px;
+  padding: 10px 12px;
   border: 1px solid #dfe9f6;
   border-radius: 10px;
   background: #f7fbff;
-  font-size: 12px;
-  line-height: 1.6;
+  font-size: 13px;
+  line-height: 1.65;
 }
 .exec-guide-foot p { margin: 0; }
 .exec-guide-foot p + p { margin-top: 4px; }
-.exec-guide-foot .muted { color: #66788f; font-size: 11px; }
+.exec-guide-foot .muted { color: #66788f; font-size: 12px; }
 </style>
