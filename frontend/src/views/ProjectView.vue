@@ -994,10 +994,18 @@ import DatasetEditorDialog from '../components/DatasetEditorDialog.vue'
 import TargetDialog from '../components/TargetDialog.vue'
 import { errText, fmtDateTime, ratioOf, stateClass, testKind, testKindLabel } from '../utils/format'
 import { usePolling } from '../utils/usePolling'
+import { setPageTitle } from '../utils/pageTitle'
 
 const route = useRoute()
 const router = useRouter()
 const project = ref<Project | null>(null)
+
+// 浏览器标签页标题：项目加载后显示项目名称，未加载/失败时回退到路由默认标题
+watch(
+  () => project.value?.name,
+  (name) => setPageTitle(name || String(route.meta?.title || '项目档案')),
+  { immediate: true },
+)
 const loading = ref(true)
 const datasetOpen = ref(false)
 const targetOpen = ref(false)

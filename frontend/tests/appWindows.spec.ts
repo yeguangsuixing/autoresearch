@@ -27,6 +27,7 @@ import { api } from '../src/api/client'
 import App from '../src/App.vue'
 import { useAuthStore } from '../src/stores/auth'
 import { useWindowsStore } from '../src/stores/windows'
+import { setTopbarStickyTitle } from '../src/composables/useTopbarTitle'
 
 const NAV_KEY = 'orbit.nav.collapsed'
 
@@ -199,24 +200,82 @@ describe('App 顶栏窗口坞', () => {
   })
 })
 
-describe('侧栏左上角折叠入口', () => {
-  it('侧栏品牌区也有折叠按钮，点击与顶栏按钮效果一致', async () => {
+describe('侧栏底部折叠入口与品牌文案', () => {
+  it('唯一折叠按钮位于侧栏底部，顶栏与品牌区不再有折叠按钮', async () => {
     setViewport(1400)
     const { wrapper } = await mountApp()
     const shell = wrapper.find('.shell')
     expect(shell.classes()).not.toContain('nav-collapsed')
 
-    const side = wrapper.find('[data-testid="nav-collapse-toggle-side"]')
-    expect(side.exists()).toBe(true)
+    // 全页只有侧栏底部一个折叠按钮
+    const allToggles = wrapper.findAll('[data-testid="nav-collapse-toggle"]')
+    expect(allToggles).toHaveLength(1)
+    expect(wrapper.find('[data-testid="nav-collapse-toggle-side"]').exists()).toBe(false)
+    expect(wrapper.find('.brand [data-testid="nav-collapse-toggle"]').exists()).toBe(false)
+    expect(wrapper.find('.topbar [data-testid="nav-collapse-toggle"]').exists()).toBe(false)
+    expect(wrapper.find('.sidebar .side-foot [data-testid="nav-collapse-toggle"]').exists()).toBe(true)
+
+    const side = allToggles[0]
     expect(side.attributes('aria-expanded')).toBe('true')
+    expect(side.attributes('aria-label')).toBe('折叠菜单')
+    expect(side.text()).toContain('折叠菜单')
 
     await side.trigger('click')
     expect(shell.classes()).toContain('nav-collapsed')
-    expect(wrapper.find('[data-testid="nav-collapse-toggle-side"]').attributes('aria-expanded')).toBe('false')
+    expect(wrapper.find('[data-testid="nav-collapse-toggle"]').attributes('aria-expanded')).toBe('false')
+    expect(wrapper.find('[data-testid="nav-collapse-toggle"]').attributes('aria-label')).toBe('展开菜单')
     expect(window.localStorage.getItem(NAV_KEY)).toBe('1')
+    // 折叠态下底部按钮仍可见
+    expect(wrapper.find('.side-foot [data-testid="nav-collapse-toggle"]').exists()).toBe(true)
 
-    await wrapper.find('[data-testid="nav-collapse-toggle-side"]').trigger('click')
+    await wrapper.find('[data-testid="nav-collapse-toggle"]').trigger('click')
     expect(shell.classes()).not.toContain('nav-collapsed')
     expect(window.localStorage.getItem(NAV_KEY)).toBe('0')
+  })
+
+  it('侧栏副标题为英文品牌，底部旧文案已移除', async () => {
+    const { wrapper } = await mountApp()
+    expect(wrapper.find('.brand-sub').text()).toBe('auto research platform')
+    const html = wrapper.html()
+    expect(html).not.toContain('自主研究平台')
+    expect(html).not.toContain('全栈原型')
+    expect(html).not.toContain('实验与 Agent 由 Orbit 后端引擎驱动')
+  })
+})
+
+describe('浏览器标签页标题与顶栏置顶标题', () => {
+  it('document.title 随路由 meta.title 变化为 Orbit Auto Research Platform - XXXX', async () => {
+    route.path = '/'
+    route.meta = { title: '全局总览' }
+    const { wrapper } = await mountApp()
+    expect(document.title).toBe('Orbit Auto Research Platform - 全局总览')
+
+    route.path = '/projects'
+    route.meta = { title: '项目中心' }
+    await nextTick()
+    expect(document.title).toBe('Orbit Auto Research Platform - 项目中心')
+    expect(wrapper.find('.topbar .page-title').text()).toBe('项目中心')
+  })
+
+  it('顶栏置顶标题可见时替换默认标题，路由切换后清空恢复', async () => {
+    route.path = '/goals/7'
+    route.meta = { title: '研究详情' }
+    const { wrapper } = await mountApp()
+    expect(wrapper.find('[data-testid="topbar-sticky-title"]').exists()).toBe(false)
+
+    setTopbarStickyTitle('CNN 手写数字分类 - 提升准确率')
+    await nextTick()
+    const sticky = wrapper.find('[data-testid="topbar-sticky-title"]')
+    expect(sticky.exists()).toBe(true)
+    expect(sticky.text()).toBe('CNN 手写数字分类 - 提升准确率')
+    expect(sticky.attributes('title')).toBe('CNN 手写数字分类 - 提升准确率')
+    // 替换显示，不并排展示两个标题
+    expect(wrapper.findAll('.topbar .page-title')).toHaveLength(1)
+
+    route.path = '/projects'
+    route.meta = { title: '项目中心' }
+    await nextTick()
+    expect(wrapper.find('[data-testid="topbar-sticky-title"]').exists()).toBe(false)
+    expect(wrapper.find('.topbar .page-title').text()).toBe('项目中心')
   })
 })
