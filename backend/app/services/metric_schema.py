@@ -170,11 +170,20 @@ WAKE_OPTIMIZATION_HINT = (
 )
 
 
+CONTINUE_OPTIMIZING_HINT = (
+    "已开启「目标持续优化」：达到预设指标后不会进入达标收尾，平台会继续派发实验追求比预设更好的结果；"
+    "请围绕当前最佳继续探索可提升的改动，不要因已达标而建议停止。"
+)
+
+
 def optimization_hint(goal) -> str | None:
-    """任务级优化优先级提示：仅语音唤醒任务返回固定说明，其余任务返回 None。"""
-    if goal_task_type(goal) != "wake_word":
-        return None
-    return WAKE_OPTIMIZATION_HINT
+    """任务级优化优先级提示：语音唤醒任务返回固定说明；开启目标持续优化时追加持续优化说明。"""
+    parts: list[str] = []
+    if goal_task_type(goal) == "wake_word":
+        parts.append(WAKE_OPTIMIZATION_HINT)
+    if getattr(goal, "continue_optimizing", None) is True:
+        parts.append(CONTINUE_OPTIMIZING_HINT)
+    return "；".join(parts) or None
 
 
 def goal_requirement_texts(goal) -> list[str]:

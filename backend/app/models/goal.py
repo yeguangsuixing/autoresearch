@@ -56,6 +56,8 @@ class Goal(Base):
     ask_timeout_minutes = Column(Integer, nullable=True)
     # 协调者子 Agent 并发上限（1–10），NULL 表示默认 3
     subagent_max_parallel = Column(Integer, nullable=True)
+    # 目标持续优化：达到预设指标后仍继续派发优化（不进入「达标收尾」）；NULL/False 视为关闭
+    continue_optimizing = Column(Boolean, nullable=True)
     created_at = Column(DateTime, default=utcnow)
     updated_at = Column(DateTime, default=utcnow, onupdate=utcnow)
     project = relationship("Project")
