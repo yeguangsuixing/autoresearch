@@ -179,12 +179,19 @@ class EmptyContentError(LLMError):
     """An otherwise valid completion without text or tool calls."""
 
 
+# 截断（finish_reason=length）空回复允许重试的上限：思考模型的 reasoning 长度非确定，
+# 同类截断重发一次有概率生成正文；仍不允许自动降级到备用模型（见 _should_fallback）。
+MAX_LENGTH_EMPTY_RETRIES = 1
+
+
 def empty_content_error(finish_reason=None, *, details: dict | None = None) -> LLMError:
-    """构造「空回复」错误：被 max_tokens 截断的不重试，其余按上游偶发处理、允许重试。
+    """构造「空回复」错误：被 max_tokens 截断的允许有限重试，其余按上游偶发处理、允许重试。
 
     个别 OpenAI 兼容网关会在模型停止但未产出文本、或中转丢包时返回空 content；
     这类失败重发同一请求通常即可恢复，因此标记 retryable，交给 chat() /
     chat_stream() 的重试循环处理（次数来自 Agent 配置的 max_retries，默认 1）。
+    finish_reason=length 只说明本次输出预算被耗尽（对思考模型常是 reasoning 过长），
+    允许同模型最多重试 MAX_LENGTH_EMPTY_RETRIES 次；重试仍为空时直接报错，不降级。
     """
     reason = str(finish_reason or "").strip().lower()
     info = dict(details or {})
@@ -194,7 +201,7 @@ def empty_content_error(finish_reason=None, *, details: dict | None = None) -> L
         return EmptyContentError(
             "模型返回了空内容：输出被截断（finish_reason=length，已达 max_tokens 上限），"
             "请调大 max_output_tokens 后重试",
-            retryable=False,
+            retryable=True,
             details=info,
         )
     return EmptyContentError(
@@ -798,7 +805,23 @@ class LLMClient:
                 "duration_ms": duration_ms,
             })
             retry_same = (not started) and attempt < self.max_retries and last_error.retryable
+            # finish_reason=length 的空回复（预算被思考/输出耗尽）只允许最多 1 次同模型重试，
+            # 防止在思考模型上把重试预算全部花光后仍全是空输出；也不允许自动降级。
+            if (
+                retry_same
+                and isinstance(last_error, EmptyContentError)
+                and str((last_error.details or {}).get("finish_reason") or "").lower() == "length"
+                and attempt >= MAX_LENGTH_EMPTY_RETRIES
+            ):
+                retry_same = False
             fallback = (not started) and not retry_same and self._should_fallback(cand_idx, candidates, last_error)
+            # 截断空回复不自动降级到备用模型：预算不足应报错并提示调大 max_output_tokens，
+            # 由调用方/用户决定是否切换模型（自动降级会把「预算不足」掩盖成别的模型结果）。
+            if (
+                isinstance(last_error, EmptyContentError)
+                and str((last_error.details or {}).get("finish_reason") or "").lower() == "length"
+            ):
+                fallback = False
             stop = started or not (retry_same or fallback)
             empty = isinstance(last_error, EmptyContentError)
             if empty and first_empty is None:

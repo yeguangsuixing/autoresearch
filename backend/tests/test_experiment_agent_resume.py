@@ -443,3 +443,79 @@ def test_resume_worker_aborts_experiment_when_agent_decides_abort(client, h_admi
         assert "依赖缺失，无法验证" in (exp.note or "")
         notices = db.scalars(select(CoordinatorNotice).where(CoordinatorNotice.goal_id == goal_id)).all()
         assert any("【准备失败】" in n.text for n in notices)
+
+
+# ---------------------------------------------------------------- 7) 续跑失败后压缩上下文并再次续跑
+def test_resume_worker_retries_after_compact_when_first_resume_fails(client, h_admin1, app, monkeypatch):
+    """续跑首次失败（如空内容/截断）：恢复会话为 running 并登记强制压缩，再续跑一次；成功则正常提交。"""
+    from app.services import agent as agent_svc, remote_exec
+
+    goal_id, exp_id, _ = _create_exp(
+        app, client, h_admin1, name="续跑重试项目", launch_state="preparing",
+    )
+    _seed_session(app, goal_id, exp_id, status="resuming")
+    calls: list[bool] = []
+
+    def fake_agent(db, goal, exp, *, idea, settings, transport=None, resume=False, **kwargs):
+        calls.append(bool(resume))
+        if len(calls) == 1:
+            experiment_trace.finish_session(
+                db, exp.id, status="error", summary="", error="模型返回了空内容：输出被截断", context={},
+            )
+            return None, type("Run", (), {"error": "模型返回了空内容：输出被截断"})()
+        experiment_trace.finish_session(
+            db, exp.id, status="done", summary="二次续跑成功。", error="", context={},
+        )
+        return {
+            "serial": exp.serial, "summary": "二次续跑成功。", "files": [],
+            "rounds": 1, "decision": "submit", "note": "已调整", "reason": "",
+        }, None
+
+    monkeypatch.setattr(agent_svc, "experiment_workspace_agent", fake_agent)
+    monkeypatch.setattr(agent_svc, "sim_agent_ready", lambda *a: True)
+    monkeypatch.setattr(remote_exec, "submit_remote_job", lambda *a, **kw: True)
+    experiment_trace._resume_worker(app.state.session_factory, exp_id, app.state.settings, None)
+
+    assert calls == [True, True]
+    events = _events(app, exp_id)
+    assert any(e.type == "status" and (e.data or {}).get("meta", {}).get("kind") == "resume_retry" for e in events)
+    # 二次续跑前登记的强制压缩请求在第二轮开头会被领取并执行（compaction 事件存在或至少 compact_request 已 claim）
+    with app.state.session_factory() as db:
+        exp = db.get(Experiment, exp_id)
+        assert exp.state == "running" and exp.launch_state == "submitted"
+        assert exp.workspace_note == "二次续跑成功。"
+
+
+def test_resume_worker_aborts_after_second_resume_failure(client, h_admin1, app, monkeypatch):
+    """续跑两次都失败：最终按准备失败中断并通知协调者。"""
+    from app.models import CoordinatorNotice
+    from app.services import agent as agent_svc
+
+    goal_id, exp_id, _ = _create_exp(
+        app, client, h_admin1, name="续跑两次失败项目", launch_state="preparing",
+    )
+    _seed_session(app, goal_id, exp_id, status="resuming")
+    calls: list[int] = []
+
+    def fake_agent(db, goal, exp, *, idea, settings, transport=None, resume=False, **kwargs):
+        calls.append(1)
+        experiment_trace.finish_session(
+            db, exp.id, status="error", summary="", error="模型返回了空内容：输出被截断", context={},
+        )
+        return None, type("Run", (), {"error": "模型返回了空内容：输出被截断"})()
+
+    monkeypatch.setattr(agent_svc, "experiment_workspace_agent", fake_agent)
+    monkeypatch.setattr(agent_svc, "sim_agent_ready", lambda *a: True)
+    experiment_trace._resume_worker(app.state.session_factory, exp_id, app.state.settings, None)
+
+    assert len(calls) == 2
+    row = _session(app, exp_id)
+    # 第二次失败时会话由 agent 自身以 error 收尾（携带错误），实验按准备失败中断
+    assert row.status in ("interrupted", "error")
+    assert "空内容" in (row.error or row.summary or "") or "续跑失败" in (row.summary or "")
+    with app.state.session_factory() as db:
+        exp = db.get(Experiment, exp_id)
+        assert exp.state == "interrupted" and exp.launch_state == "aborted"
+        assert "准备阶段放弃" in (exp.note or "")
+        notices = db.scalars(select(CoordinatorNotice).where(CoordinatorNotice.goal_id == goal_id)).all()
+        assert any("【准备失败】" in n.text for n in notices)

@@ -173,8 +173,8 @@ def test_llm_stream_retries_empty_content_then_succeeds():
     assert calls["n"] == 2
 
 
-def test_llm_empty_content_truncated_is_not_retried():
-    """finish_reason=length（被 max_tokens 截断）导致的空回复重试也没用，直接报可操作的错误。"""
+def test_llm_empty_content_truncated_retries_once_then_errors():
+    """finish_reason=length 的空回复允许 1 次同模型重试（思考链非确定，重试可能出正文）；仍为空则报可操作的错误。"""
     calls = {"n": 0}
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -184,9 +184,24 @@ def test_llm_empty_content_truncated_is_not_retried():
     client = LLMClient("https://x.example/v1", "k", "m", max_retries=2, backoff_seconds=0, transport=httpx.MockTransport(handler))
     with pytest.raises(LLMError) as ei:
         client.chat([{"role": "user", "content": "x"}])
-    assert ei.value.retryable is False
     assert "max_output_tokens" in ei.value.message
-    assert calls["n"] == 1
+    # max_retries=2 也只重试 1 次：截断空回复的重试上限独立于普通错误
+    assert calls["n"] == 2
+
+
+def test_llm_empty_content_truncated_retry_then_succeeds():
+    """截断空回复重试一次后出正文：正常返回，不报错。"""
+    calls = {"n": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return httpx.Response(200, json={"choices": [{"message": {"content": ""}, "finish_reason": "length"}]})
+        return httpx.Response(200, json=chat_body("ok"))
+
+    client = LLMClient("https://x.example/v1", "k", "m", max_retries=2, backoff_seconds=0, transport=httpx.MockTransport(handler))
+    assert client.chat([{"role": "user", "content": "x"}])["content"] == "ok"
+    assert calls["n"] == 2
 
 
 def test_chat_json_falls_back_when_response_format_unsupported():
@@ -1783,7 +1798,7 @@ def test_generic_domain_project_and_custom_metrics(client, h_admin1, app):
 
 @pytest.mark.parametrize("retries, replies, expected", [
     (0, [""], [("empty", 0, "skipped")]),
-    (2, ["length"], [("empty", 0, "skipped")]),
+    (2, ["length", "length"], [("empty", 0, ""), ("start", 1, ""), ("empty", 1, "stopped")]),
     (1, ["", ""], [("empty", 0, ""), ("start", 1, ""), ("empty", 1, "exhausted")]),
     (2, ["", "error", "ok"], [
         ("empty", 0, ""), ("start", 1, ""), ("error", 1, ""), ("start", 2, ""), ("success", 2, ""),
@@ -1885,8 +1900,8 @@ def test_empty_retry_observer_skipped_after_error_exhausts_budget():
     assert events == [("empty", 0, 0, "skipped")]
 
 
-def test_llm_stream_empty_content_truncated_without_observer_is_not_retried():
-    """finish_reason=length 的流式空回复即使未提供回调也不重试。"""
+def test_llm_stream_empty_content_truncated_retries_once_without_observer():
+    """finish_reason=length 的流式空回复即使未提供回调也只重试一次（思考链非确定），仍空则报错。"""
     calls = []
 
     def handler(request):
@@ -1901,9 +1916,9 @@ def test_llm_stream_empty_content_truncated_without_observer_is_not_retried():
                        backoff_seconds=0, transport=httpx.MockTransport(handler))
     with pytest.raises(LLMError) as ei:
         list(client.chat_stream([]))
-    assert ei.value.retryable is False
     assert "max_output_tokens" in ei.value.message
-    assert len(calls) == 1
+    # 截断空回复的重试上限是 1 次，不受 max_retries=2 影响
+    assert len(calls) == 2
 
 
 def test_draft_stream_emits_live_context_growth(client, h_admin1, app, install_llm, enable_roles):
