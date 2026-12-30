@@ -30,6 +30,7 @@ class GoalBody(BaseModel):
     gpus_per_experiment: int | None = None  # 每实验 GPU 数（默认 1）
     execution_mode: str | None = None  # platform=平台托管（默认）| executor=执行者 Agent 监督
     repeats: int | None = None  # 同一改动的重复次数（1..5），默认 1
+    continue_optimizing: bool | None = None  # 目标持续优化：达标后继续优化
 
 
 class GoalUpdateBody(BaseModel):
@@ -57,6 +58,10 @@ class ExecutionModeBody(BaseModel):
 
 
 class SelfcheckBody(BaseModel):
+    enabled: bool
+
+
+class ContinueOptimizingBody(BaseModel):
     enabled: bool
 
 
@@ -171,6 +176,12 @@ class AskTimeoutBody(BaseModel):
 def set_goal_selfcheck(goal_id: int, body: SelfcheckBody, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     """开启/关闭目标的协调者 30 分钟自动自检。"""
     return _goal_json(goal_svc.set_selfcheck(db, user, goal_id, body.enabled))
+
+
+@router.put("/goals/{goal_id}/continue-optimizing")
+def set_goal_continue_optimizing(goal_id: int, body: ContinueOptimizingBody, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    """开启/关闭目标持续优化：达到预设指标后继续优化。"""
+    return _goal_json(goal_svc.set_continue_optimizing(db, user, goal_id, body.enabled))
 
 
 @router.get("/goals/{goal_id}/ask-timeout/preview")

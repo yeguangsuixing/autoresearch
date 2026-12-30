@@ -13,6 +13,12 @@
         <h1 ref="goalTitleRef" style="margin: 0 0 4px" data-testid="goal-title">
           {{ goal.project_name }} / {{ goal.name }}
           <span class="em" :class="stateClass(goal.state)">{{ goal.state }}</span>
+          <span
+            v-if="goal.continue_optimizing && goal.target_met && ['研究中', '已暂停'].includes(goal.state)"
+            class="em goal-continue-badge"
+            data-testid="goal-continue-badge"
+            title="已开启「目标持续优化」：达到预设指标后不结束研究，继续派发实验追求更好的结果"
+          >已达标 · 持续优化中</span>
           <button
             v-if="canEditGoal"
             type="button"
@@ -2413,6 +2419,7 @@ async function confirmTerminate() {
 
 <style scoped>
 .goal-head-side { flex-direction: column; align-items: flex-end; gap: 6px; }
+.goal-continue-badge { margin-left: 4px; color: #2455cc; background: #e6eeff; }
 .goal-exec-mode {
   display: inline-flex;
   flex-wrap: wrap;

@@ -155,6 +155,86 @@ def has_baseline(values) -> bool:
     return any(_is_num(v) for v in (values or []))
 
 
+def continue_optimizing(goal: Goal) -> bool:
+    """目标是否开启了「持续优化」：达到预设指标后不进入达标收尾，继续派发寻找更优结果。"""
+    return getattr(goal, "continue_optimizing", None) is True
+
+
+CONTINUE_OPTIMIZING_LOG = "目标已达预设指标（持续优化开启）：继续派发寻找更优结果，不进入达标收尾"
+
+
+def _log_continue_optimizing(goal: Goal) -> None:
+    """达标且持续优化开启时在目标日志写一条提示（同一提示只写一次）。"""
+    if CONTINUE_OPTIMIZING_LOG in (goal.log or []):
+        return
+    _goal_log_insert(goal, CONTINUE_OPTIMIZING_LOG)
+
+
+def goal_target_met(goal: Goal, v: list | None, test_metrics=None) -> bool:
+    """当前向量（默认用目标当前最佳快照）是否已满足目标指标与全部测试集条件。
+
+    用于 UI 展示（目标详情页「已达标 · 持续优化中」）与协调者上下文提示；
+    判定口径与达标收尾使用的 fits() 完全一致。
+    """
+    vector = list(v) if v is not None else list(getattr(goal, "best", None) or [])
+    for i, t in enumerate(goal.target or []):
+        if t is None:
+            continue
+        if i >= len(vector) or not _is_num(vector[i]):
+            return False
+    return fits(goal, vector, test_metrics)
+
+
+def _met_gap(goal: Goal, i: int, t: float, value: float, direction: str) -> float:
+    """第 i 个指标超出已达成目标的归一化余量（未达标时返回 0）。"""
+    improvement = (t - value) if direction == "le" else (value - t)
+    denom = max(0.01, abs(float(t) - _metric_base(goal, i)))
+    return -improvement / denom
+
+
+def _exceeded_score(goal: Goal, v: list, test_metrics=None) -> float:
+    """持续优化且已达标后的排序分（越小越好）：把已达标指标的目标差距推进为超额提升。
+
+    仅在 continue_optimizing 开启且 fits() 已成立时调用（调用方负责守卫）；
+    有整体目标的指标按达标归一化余量（t 与基线距离）继续优化，无整体目标的指标回退为相对基线的绝对改进；
+    无整体目标的测试集条件（纯条件目标）按条件阈值归一化余量计入；未达标指标（未达标即未 fits）不参与。
+    """
+    count = len(v)
+    defs = goal_metric_defs(goal)
+    total = 0.0
+    for i, t in enumerate(goal.target or []):
+        if t is None or i >= len(v) or not _is_num(v[i]):
+            continue
+        direction = metric_direction(goal, i)
+        if i < len(defs):
+            direction = defs[i].get("direction") or direction
+        total += _met_gap(goal, i, float(t), float(v[i]), direction)
+    if all(t is None for t in (goal.target or [])) and defs and v and _is_num(v[0]):
+        # target 全空（未命中 has_target 分支时）：保持 score() 原本的主指标相对基线改进
+        direction = defs[0].get("direction") or "ge"
+        base0 = _metric_base(goal, 0)
+        improvement = (base0 - float(v[0])) if direction == "le" else (float(v[0]) - base0)
+        total = -improvement / max(0.01, abs(base0))
+    # 无整体目标的测试集条件：按条件阈值归一化余量继续优化
+    targeted_metrics = {
+        (defs[i].get("key") or defs[i].get("metric") or defs[i].get("name"))
+        for i, t in enumerate(goal.target or [])
+        if t is not None and i < len(defs)
+    }
+    for r in evaluate_conditions(goal.conditions or [], test_metrics):
+        metric = r.get("metric")
+        if metric in targeted_metrics:
+            continue
+        if not r.get("satisfied") or r.get("missing") or not _is_num(r.get("actual")):
+            continue
+        op = r.get("op") or "ge"
+        target = float(r.get("value") or 0)
+        actual = float(r["actual"])
+        improvement = (target - actual) if op == "le" else (actual - target)
+        total += -improvement / max(0.01, abs(target))
+    return total
+
+
 def pad_values(values, count: int) -> list:
     """按指标数量补齐 / 截断列表，缺失项用 None 表示“未测量”。"""
     vals = list(values or [])[:count]
@@ -346,6 +426,9 @@ def score(goal: Goal, v: list | None, test_metrics=None) -> float:
             total += gap / max(0.01, denom)
         if conditions:
             total += _condition_score(conditions, test_metrics)
+        if total == 0.0 and continue_optimizing(goal):
+            # 持续优化且已达标：把已达标指标的目标差距推进为超额提升，保证能继续比较优劣
+            total = _exceeded_score(goal, v, test_metrics)
         return total
     defs = goal_metric_defs(goal)
     total = 0.0
@@ -361,6 +444,8 @@ def score(goal: Goal, v: list | None, test_metrics=None) -> float:
         total += gap / max(0.01, abs(t - _metric_base(goal, i)))
     if conditions:
         total += _condition_score(conditions, test_metrics)
+        if total == 0.0 and continue_optimizing(goal):
+            total = _exceeded_score(goal, v, test_metrics)
     elif not has_target and v and defs:
         # target 全为空且无条件：按主指标相对基线的改进给分（越小越好，保证能选出最佳）
         direction = defs[0].get("direction") or "ge"
@@ -407,6 +492,31 @@ def rank_key(goal: Goal, v: list | None, test_metrics=None, *, baseline: bool = 
     has_wake_target = bool(targets) and targets[0] is not None
     if not baseline or not has_wake_target:
         objective_gap += _condition_gap(conditions, test_metrics, "wake_rate")
+    if (
+        constraint_gap == 0.0
+        and objective_gap == 0.0
+        and not baseline
+        and continue_optimizing(goal)
+    ):
+        # 持续优化且误唤醒已达标：把已达标的约束与唤醒率目标推进为超额提升，保证能继续比较优劣
+        if len(targets) > 1 and targets[1] is not None and len(v) > 1 and _is_num(v[1]):
+            constraint_gap = _met_gap(goal, 1, float(targets[1]), float(v[1]), "le")
+        if has_wake_target:
+            objective_gap = _met_gap(goal, 0, float(targets[0]), wake_rate, "ge")
+        else:
+            base0 = base_wake
+            objective_gap = -max(0.0, wake_rate - base0) / max(0.01, abs(base0))
+        for r in evaluate_conditions(conditions, test_metrics):
+            if not r.get("satisfied") or r.get("missing") or not _is_num(r.get("actual")):
+                continue
+            target = float(r.get("value") or 0)
+            actual = float(r["actual"])
+            gap = (target - actual) if r.get("op") == "le" else (actual - target)
+            extra = -gap / max(0.01, abs(target))
+            if r.get("metric") == "false_wake_count":
+                constraint_gap += extra
+            else:
+                objective_gap += extra
     return (constraint_gap, objective_gap)
 
 
@@ -952,8 +1062,13 @@ def settle_repeat_group(session: Session, goal: Goal, group_serial: int, exps: l
         _freeze_report(session, goal, leader, exps, result=label)
     except Exception:  # noqa: BLE001 固化失败不阻断组结算，报告读取端会回退并标注
         log.warning("freeze repeat leader report failed goal=%s group=%s", goal.id, group_serial, exc_info=True)
-    if full and better and has_baseline(med) and fits(goal, med, med_tm) and goal.state != "已终止":
+    if (
+        full and better and has_baseline(med) and fits(goal, med, med_tm)
+        and goal.state != "已终止" and not continue_optimizing(goal)
+    ):
         goal.state = "达标收尾"
+    if full and better and has_baseline(med) and fits(goal, med, med_tm) and continue_optimizing(goal):
+        _log_continue_optimizing(goal)
     _goal_log_insert(goal, f"重复组 #{group_serial} 判定 · {label} · {stats or '无有效指标'}", dedupe=True)
     # 假设账本二期：重复组组长结果确定后触发假设自动判定；判定失败不影响结算
     from app.services import hypothesis_eval
@@ -1180,8 +1295,10 @@ def finish_experiment(session: Session, goal: Goal, exp: Experiment, exps: list[
         # 放在知识库与 checkpoint 落库之后调用（session.flush 让本事务内新增的条目可见）。
         session.flush()
         _freeze_report(session, goal, exp, exps, result=status)
-    if not in_group and v is not None and fits(goal, v, tm) and goal.state != "已终止":
+    if not in_group and v is not None and fits(goal, v, tm) and goal.state != "已终止" and not continue_optimizing(goal):
         goal.state = "达标收尾"
+    if not in_group and v is not None and fits(goal, v, tm) and continue_optimizing(goal):
+        _log_continue_optimizing(goal)
     if not in_group and settings is not None:
         arm_dispatch_hold(session, goal, settings)
     if in_group:

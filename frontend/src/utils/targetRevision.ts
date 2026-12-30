@@ -32,5 +32,7 @@ export function buildRevisePrevious(goal: any): any {
     n: goal.n,
     concurrency: goal.concurrency ?? goal.n ?? null,
     conditions: Array.isArray(goal.conditions) ? goal.conditions : [],
+    execution_mode: (goal as any).execution_mode ?? null,
+    continue_optimizing: (goal as any).continue_optimizing === true,
   }
 }

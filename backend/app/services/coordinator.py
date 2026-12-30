@@ -100,7 +100,7 @@ from app.services.metric_schema import (
     test_kind_label,
 )
 from app.services.progress import experiment_stage, progress_label
-from app.services.sim import IDEAS, direction_name, metric_direction, metric_names
+from app.services.sim import IDEAS, direction_name, goal_target_met, metric_direction, metric_names
 from app.services.test_sets import test_kind, test_parts
 
 log = logging.getLogger("orbit")
@@ -1456,6 +1456,10 @@ def _build_context(
     hint = optimization_hint(goal)
     if hint:
         ctx["目标"]["优化策略"] = hint
+    top_exp = next((e for e in exps if e.serial == goal.top), None) if goal.top else None
+    best_tm = top_exp.test_metrics if top_exp is not None else None
+    ctx["目标"]["持续优化"] = getattr(goal, "continue_optimizing", None) is True
+    ctx["目标"]["已达标"] = goal_target_met(goal, goal.best, best_tm)
     return ctx, scopes
 
 

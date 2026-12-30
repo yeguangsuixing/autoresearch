@@ -183,6 +183,16 @@
               <small class="muted">{{ executionMode === 'executor' ? '执行者接管训练/评估阶段' : '训练结束后平台自动评估收口' }}</small>
             </span>
           </label>
+          <label class="res-field" title="勾选后，即使达到目标指标与目标条件也不结束研究，继续派发实验追求更好的结果，直到手动终止或关闭该选项">
+            <span class="res-label">目标持续优化</span>
+            <span class="res-control">
+              <label class="res-check">
+                <input v-model="continueOptimizing" type="checkbox" data-testid="target-continue-optimizing" />
+                <span>达到预设指标后继续优化</span>
+              </label>
+              <small class="muted">不勾选：达到目标后自动收尾为「已达成」</small>
+            </span>
+          </label>
         </div>
       </div>
       <p v-if="error" class="error-text" role="alert" data-testid="target-error">{{ error }}</p>
@@ -228,6 +238,7 @@ interface PreviousGoal {
   concurrency?: number | null
   conditions?: GoalCondition[]
   execution_mode?: string | null
+  continue_optimizing?: boolean
 }
 /** 一条目标要求：`overall:{metricIndex}` 或 `${metricKey}|${scope}` */
 interface ReqDraft {
@@ -249,6 +260,7 @@ const cpuSlots = ref(0)
 const repeats = ref(1)
 const gpusPerExperiment = ref(1)
 const executionMode = ref<'platform' | 'executor'>('platform')
+const continueOptimizing = ref(false)
 const gpuUse = reactive<Record<number, boolean>>({})
 const gpuLimit = reactive<Record<number, number>>({})
 const saving = ref(false)
@@ -589,6 +601,7 @@ function initResource(prev: PreviousGoal | null | undefined) {
   repeats.value = prev ? Math.max(1, Math.min(5, Number((prev as any).repeats ?? 1))) : 1
   gpusPerExperiment.value = prev ? Math.max(1, Math.min(16, Math.floor(Number((prev as any).gpus_per_experiment ?? 1) || 1))) : 1
   executionMode.value = prev && (prev as any).execution_mode === 'executor' ? 'executor' : 'platform'
+  continueOptimizing.value = prev ? (prev as any).continue_optimizing === true : false
   const prevSlots = prev && Array.isArray(prev.slots) && prev.slots.length ? prev.slots : null
   if (prevSlots) {
     // 混合槽位回填：CPU 槽位数 = "CPU" 出现次数；每张 GPU 槽位数 = "GPU <n>" 出现次数
@@ -744,6 +757,7 @@ async function submit() {
   const ssh = isSsh.value
   const payload: any = { name: name.value, target, tests, repeats: Math.max(1, Math.min(5, Number(repeats.value) || 1)) }
   payload.execution_mode = executionMode.value === 'executor' ? 'executor' : 'platform'
+  payload.continue_optimizing = !!continueOptimizing.value
   if (condPayload.length) payload.conditions = condPayload
   let gpusPer = 1
   if (canUseGpu.value) {
@@ -904,6 +918,8 @@ async function submit() {
 .exec-fields { grid-template-columns: repeat(auto-fit, minmax(min(320px, 100%), 1fr)); }
 .exec-fields .res-control .res-input { width: auto; min-width: 240px; flex: 1 1 240px; }
 .res-control small { font-size: 11.5px; }
+.res-check { display: inline-flex; align-items: center; gap: 6px; margin: 0; cursor: pointer; font-size: 13px; }
+.res-check input { flex: 0 0 auto; width: 15px; height: 15px; accent-color: #1d6ff2; }
 
 .res-gpus { display: grid; gap: 8px; margin-top: 10px; }
 .gpu-card {

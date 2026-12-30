@@ -62,8 +62,11 @@ const satisfiedConditionCount = computed(
 const condOverviewSummary = computed(() => {
   const rows = props.conditionRows
   const baseline = props.hasBest ? `当前最佳实验 EXP-${props.goal?.top}` : '尚无基线实验'
-  if (!rows.length) return baseline
-  return `已满足 ${satisfiedConditionCount.value}/${rows.length} 条件 · ${baseline}`
+  const continuing = props.goal?.continue_optimizing === true
+  // 目标持续优化开启时：当前最佳已达标（target_met）提示仍在继续优化
+  const suffix = continuing && props.goal?.target_met ? ' · 已达标 · 持续优化中' : ''
+  if (!rows.length) return baseline + suffix
+  return `已满足 ${satisfiedConditionCount.value}/${rows.length} 条件 · ${baseline}` + suffix
 })
 </script>
 

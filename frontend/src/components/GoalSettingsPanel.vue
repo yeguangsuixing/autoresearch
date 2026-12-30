@@ -18,6 +18,29 @@
     <p v-if="selfcheckError" class="failure-box" role="alert" data-testid="goal-selfcheck-error" style="margin-top: 8px">{{ selfcheckError }}</p>
   </section>
 
+  <section v-if="goal.mine" class="panel goal-continue-opt-panel" data-testid="goal-continue-opt-panel" style="margin-top: 14px">
+    <div class="row" style="justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap">
+      <div>
+        <strong>◈ 目标持续优化</strong>
+        <div class="muted" style="margin-top: 4px">
+          开启后，即使已达到预设指标与目标条件也不结束研究，继续派发实验追求更好的结果，直到手动终止或关闭此选项；关闭后达到预设指标会按原规则进入达标收尾并结束。
+          <template v-if="goal.target_met">当前最佳<b data-testid="goal-continue-opt-target-met">已达标</b>。</template>
+        </div>
+      </div>
+      <button
+        type="button"
+        class="small"
+        :class="{ on: continueOptimizingOn }"
+        data-testid="goal-continue-opt-toggle"
+        :disabled="continueOptimizingSaving || !continueOptimizingEditable"
+        :aria-pressed="continueOptimizingOn"
+        @click="toggleContinueOptimizing"
+      >{{ continueOptimizingOn ? '已开启' : '已关闭' }}</button>
+    </div>
+    <p v-if="!continueOptimizingEditable" class="muted" data-testid="goal-continue-opt-readonly" style="margin-top: 6px">目标当前状态不可修改该选项（仅待开始 / 研究中 / 已暂停可切换）。</p>
+    <p v-if="continueOptimizingError" class="failure-box" role="alert" data-testid="goal-continue-opt-error" style="margin-top: 8px">{{ continueOptimizingError }}</p>
+  </section>
+
   <section v-if="goal.mine" class="panel goal-ask-timeout-panel" data-testid="goal-ask-timeout-panel" style="margin-top: 14px">
     <div class="row" style="justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap">
       <div>
@@ -215,6 +238,37 @@ async function toggleSelfcheck() {
     selfcheckError.value = errText(e)
   } finally {
     selfcheckSaving.value = false
+  }
+}
+
+/* ---------- 目标持续优化开关 ---------- */
+
+const CONTINUE_OPT_EDITABLE_STATES = ['待开始', '研究中', '已暂停']
+const continueOptimizingSaving = ref(false)
+const continueOptimizingError = ref('')
+const continueOptimizingOn = computed(() => props.goal?.continue_optimizing === true)
+const continueOptimizingEditable = computed(() => {
+  const g = props.goal
+  return !!g && !g.archived && CONTINUE_OPT_EDITABLE_STATES.includes(g.state)
+})
+
+async function toggleContinueOptimizing() {
+  const g = props.goal
+  if (!g || continueOptimizingSaving.value || !continueOptimizingEditable.value) return
+  const prev = g.continue_optimizing
+  const next = !continueOptimizingOn.value
+  continueOptimizingError.value = ''
+  continueOptimizingSaving.value = true
+  g.continue_optimizing = next
+  try {
+    const res = await api.put<GoalDetail>(`/goals/${g.id}/continue-optimizing`, { enabled: next })
+    const saved = res && typeof res === 'object' && 'continue_optimizing' in res ? res.continue_optimizing === true : next
+    if (props.goal?.id === g.id) g.continue_optimizing = saved
+  } catch (e) {
+    g.continue_optimizing = prev
+    continueOptimizingError.value = errText(e)
+  } finally {
+    continueOptimizingSaving.value = false
   }
 }
 

@@ -50,6 +50,7 @@ from app.services.sim import (
     fill_goal,
     goal_effective_concurrency,
     goal_gpu_count,
+    goal_target_met,
     is_unstarted,
     metric_names,
     occupied_slots,
@@ -253,6 +254,17 @@ def _normalize_conditions(raw_conditions, project: Project, ver: ProjectConfigVe
     return out
 
 
+def _parse_continue_optimizing(raw, *, default: bool = False) -> bool:
+    """解析「目标持续优化」开关：缺省用 default（修订目标沿用原目标设置），只接受布尔值。"""
+    if raw is None:
+        return bool(default)
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, (int, float)) and raw in (0, 1):
+        return bool(raw)
+    raise HTTPException(status_code=422, detail="continue_optimizing 必须是布尔值")
+
+
 @with_goal_lock
 def create_goal(db: Session, user: User, payload: dict, from_goal_id: int | None = None, *, settings=None, transport=None) -> Goal:
     if user.firm_id is None:
@@ -395,11 +407,13 @@ def create_goal(db: Session, user: User, payload: dict, from_goal_id: int | None
     if mode_value not in ("", "platform", "executor"):
         raise HTTPException(status_code=422, detail="执行方式只支持 platform（平台托管）或 executor（执行者 Agent 监督）")
     execution_mode = "executor" if mode_value == "executor" else "platform"
+    continue_optimizing = _parse_continue_optimizing(payload.get("continue_optimizing"), default=bool(previous and previous.continue_optimizing))
     goal = Goal(
         firm_id=project.firm_id, project_id=project.id, config_version_id=ver.id, repeats=repeats,
         version=(previous.version + 1 if previous else 1), name=name, target=target, n=n, slots=slots,
         gpus_per_experiment=gpus_per_experiment,
         execution_mode=execution_mode,
+        continue_optimizing=continue_optimizing,
         conditions=conditions or None,
         tests=copy.deepcopy(tests), dataset=copy.deepcopy(ver.dataset), state="待开始",
         best=initial_best, top=0, serial=0, log=[], guide=(previous.guide if previous else ""),
@@ -416,7 +430,8 @@ def create_goal(db: Session, user: User, payload: dict, from_goal_id: int | None
     db.add(AuditLog(firm_id=project.firm_id, user_id=user.id, action="goal.create" if not previous else "goal.revise",
                     detail={"goal_id": goal.id, "project_id": project.id, "target": target, "conditions": conditions,
                 "slots": slots, "gpus_per_experiment": gpus_per_experiment,
-                "execution_mode": execution_mode, "from": from_goal_id}))
+                "execution_mode": execution_mode, "continue_optimizing": continue_optimizing,
+                "from": from_goal_id}))
     db.commit()
     db.refresh(goal)
     _publish(project.firm_id, "goal.updated", goal.id)
@@ -1787,6 +1802,8 @@ def goal_detail(db: Session, user: User, goal_id: int) -> dict:
         "serial": goal.serial, "guide": goal.guide or "", "held": goal.held or [],
         "from_goal_id": goal.from_goal_id,
         "selfcheck_enabled": goal.selfcheck_enabled is not False,
+        "continue_optimizing": goal.continue_optimizing is True,
+        "target_met": goal_target_met(goal, goal.best, tm_top),
         "ask_timeout_minutes": _ask_timeout_effective(goal),
         "subagent_max_parallel": (
             int(goal.subagent_max_parallel)
@@ -2155,6 +2172,40 @@ def set_selfcheck(db: Session, user: User, goal_id: int, enabled: bool) -> dict:
     ))
     db.commit()
     _publish(goal.firm_id, "goal.updated", goal.id)
+    return goal_detail(db, user, goal.id)
+
+
+def set_continue_optimizing(db: Session, user: User, goal_id: int, enabled: bool) -> dict:
+    """开启/关闭目标持续优化：达到预设指标后继续派发；仅待开始 / 研究中 / 已暂停的目标可切换。"""
+    goal = get_owned_goal(db, user, goal_id)
+    if goal.archived_at is not None:
+        raise HTTPException(status_code=409, detail="已归档目标不可修改")
+    if goal.state not in GOAL_EDITABLE_STATES:
+        raise HTTPException(
+            status_code=409,
+            detail=f"目标当前状态为「{goal.state}」，不可修改；仅待开始 / 研究中 / 已暂停的目标可修改",
+        )
+    value = bool(enabled)
+    if (goal.continue_optimizing is True) != value:
+        goal.continue_optimizing = value
+        _log(goal, "已开启目标持续优化：达到预设指标后继续优化" if value else "已关闭目标持续优化：达到预设指标后停止")
+        db.add(AuditLog(
+            firm_id=goal.firm_id, user_id=user.id, action="goal.continue_optimizing",
+            detail={"goal_id": goal.id, "enabled": value},
+        ))
+        db.add(CoordinatorNotice(
+            goal_id=goal.id,
+            firm_id=goal.firm_id,
+            state="排队中" if goal.state == "研究中" else "仅记录",
+            text=(
+                "所有者开启了「目标持续优化」：达到预设指标后不要进入达标收尾，继续派发实验寻找比预设更好的结果，"
+                "直到所有者手动终止或关闭该选项。"
+                if value else
+                "所有者关闭了「目标持续优化」：达到预设指标后将按原规则进入达标收尾并结束研究。"
+            ),
+        ))
+        db.commit()
+        _publish(goal.firm_id, "goal.updated", goal.id)
     return goal_detail(db, user, goal.id)
 
 
