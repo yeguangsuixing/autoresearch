@@ -13,6 +13,7 @@ const API_CLIENT_RUNTIME_EXPORTS = [
   'ApiError',
   'api',
   'apiErrorDetail',
+  'captureRenewedToken',
   'connectEvents',
   'getApiBase',
   'getToken',

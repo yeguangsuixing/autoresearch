@@ -97,7 +97,10 @@ def login(body: LoginBody, request: Request, db: Session = Depends(get_db)):
     user = db.scalar(select(User).where(User.email == email))
     if not user or not user.is_active or not verify_password(body.password, user.password_hash):
         raise HTTPException(status_code=401, detail="邮箱或密码错误")
-    token = create_access_token(user.id, request.app.state.settings.jwt_secret, request.app.state.settings.access_token_minutes)
+    token = create_access_token(
+        user.id, request.app.state.settings.jwt_secret, request.app.state.settings.access_token_minutes,
+        int(getattr(user, "token_version", 0) or 0),
+    )
     return {"token": token, "user": _user_dto(db, user)}
 
 
@@ -136,7 +139,14 @@ def system_database(user: User = Depends(get_current_user), db: Session = Depend
 
 
 @router.put("/auth/password")
-def change_password(body: ChangePasswordBody, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    """登录用户修改自己的密码（需验证原密码）。"""
+def change_password(body: ChangePasswordBody, request: Request, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    """登录用户修改自己的密码（需验证原密码）。修改后旧令牌立即失效，返回新令牌供当前设备继续使用。"""
     storage.change_own_password(db, user, body.old_password, body.new_password)
-    return {"ok": True}
+    # 不通过中间件再下发基于旧令牌版本的续期令牌；新令牌只在响应体返回
+    request.state.renewed_token = None
+    db.refresh(user)
+    token = create_access_token(
+        user.id, request.app.state.settings.jwt_secret, request.app.state.settings.access_token_minutes,
+        int(getattr(user, "token_version", 0) or 0),
+    )
+    return {"ok": True, "token": token}

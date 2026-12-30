@@ -7,6 +7,8 @@ vi.mock('../src/api/client', async () => (await import('./helpers/mockApiClient'
 vi.mock('element-plus/es/components/message/index', async () => (await import('./helpers/elementPlusMessageMock')).elementPlusMessageMock())
 
 import { api } from '../src/api/client'
+import { createPinia, setActivePinia } from 'pinia'
+import { useAuthStore } from '../src/stores/auth'
 import ChangePasswordDialog from '../src/components/ChangePasswordDialog.vue'
 
 const ElDialogStub = defineComponent({
@@ -36,6 +38,7 @@ async function fill(wrapper: any, oldPwd: string, next: string, confirm: string)
 
 beforeEach(() => {
   vi.clearAllMocks()
+  setActivePinia(createPinia())
   vi.mocked(api.put).mockResolvedValue({ ok: true } as any)
 })
 
@@ -59,6 +62,21 @@ describe('修改密码对话框', () => {
     await wrapper.find('form').trigger('submit')
     await flushPromises()
     expect(api.put).toHaveBeenCalledWith('/auth/password', { old_password: 'orbit123', new_password: 'newpass1' })
+    expect(wrapper.emitted('update:modelValue')?.[0]).toEqual([false])
+    wrapper.unmount()
+  })
+
+  it('修改成功后使用接口返回的新令牌，其他设备旧令牌立即失效', async () => {
+    const auth = useAuthStore()
+    auth.token = 'old-token'
+    auth.user = { id: 1, name: '测试', email: 'a@test.local', role: 'member', firm_id: 1, firm_name: '测试企业', is_admin: false, is_platform_admin: false } as any
+    vi.mocked(api.put).mockResolvedValueOnce({ ok: true, token: 'new-token' } as any)
+    const wrapper = mountDialog()
+    await fill(wrapper, 'orbit123', 'newpass1', 'newpass1')
+    await wrapper.find('form').trigger('submit')
+    await flushPromises()
+    expect(api.put).toHaveBeenCalledWith('/auth/password', { old_password: 'orbit123', new_password: 'newpass1' })
+    expect(auth.token).toBe('new-token')
     expect(wrapper.emitted('update:modelValue')?.[0]).toEqual([false])
     wrapper.unmount()
   })

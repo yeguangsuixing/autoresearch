@@ -31,10 +31,12 @@
 import { reactive, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus/es/components/message/index'
 import { api } from '../api/client'
+import { useAuthStore } from '../stores/auth'
 import { errText } from '../utils/format'
 
 const props = defineProps<{ modelValue: boolean }>()
 const emit = defineEmits<{ (e: 'update:modelValue', v: boolean): void }>()
+const auth = useAuthStore()
 
 const form = reactive({ old: '', next: '', confirm: '' })
 const error = ref('')
@@ -83,8 +85,10 @@ async function submit() {
   }
   saving.value = true
   try {
-    await api.put('/auth/password', { old_password: form.old, new_password: form.next })
-    ElMessage.success('密码已修改')
+    const res = await api.put<{ ok: boolean; token?: string }>('/auth/password', { old_password: form.old, new_password: form.next })
+    // 修改密码后该账号的旧令牌全部失效；当前设备换用接口返回的新令牌继续在线
+    if (res && res.token) auth.replaceToken(res.token)
+    ElMessage.success('密码已修改，其他设备需使用新密码重新登录')
     emit('update:modelValue', false)
   } catch (e) {
     error.value = errText(e)

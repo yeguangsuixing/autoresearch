@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { ApiError, api, bindDraftBreedEnvs, bindProjectBreedEnvs, bindProjectTestEnv, cancelExperimentAgentMessage, checkProjectTests, exportDraftChat, exportExperimentAgent, exportExperimentReport, exportSubagent, getCoordinatorLlmRequests, getCoordinatorSummary, getDirectorLlmRequests, getDraftLlmRequests, getExperimentAgentLlmRequests, getSubagentLlmRequests, getDirectorSummary, getToken, request, requestExperimentAgentCompact, setToken, steerCoordinatorMessage, steerExperimentAgentMessage, streamRequest } from '../src/api/client'
+import { ApiError, api, bindDraftBreedEnvs, bindProjectBreedEnvs, bindProjectTestEnv, cancelExperimentAgentMessage, captureRenewedToken, checkProjectTests, exportDraftChat, exportExperimentAgent, exportExperimentReport, exportSubagent, getCoordinatorLlmRequests, getCoordinatorSummary, getDirectorLlmRequests, getDraftLlmRequests, getExperimentAgentLlmRequests, getSubagentLlmRequests, getDirectorSummary, getToken, request, requestExperimentAgentCompact, setToken, steerCoordinatorMessage, steerExperimentAgentMessage, streamRequest } from '../src/api/client'
 
 describe('api client', () => {
   afterEach(() => {
@@ -21,6 +21,32 @@ describe('api client', () => {
     const [url, init] = fetchMock.mock.calls[0]
     expect(url).toBe('/api/v1/healthz')
     expect(init.headers.Authorization).toBe('Bearer abc')
+  })
+
+  it('响应头 X-Access-Token 的续期令牌会替换本地令牌并广播 orbit:token-renewed', async () => {
+    const fresh = 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2lnbmF0dXJl'
+    const old = 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.b2xk'
+    setToken(old)
+    const events: string[] = []
+    const listener = (ev: Event) => events.push((ev as CustomEvent).detail)
+    window.addEventListener('orbit:token-renewed', listener)
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      headers: { get: (name: string) => (name.toLowerCase() === 'x-access-token' ? fresh : 'application/json') },
+      json: async () => ({ ok: 1 }),
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    await request('GET', '/healthz')
+    expect(getToken()).toBe(fresh)
+    expect(events).toEqual([fresh])
+    // 与当前令牌相同或非 JWT 形态不替换
+    setToken(old)
+    events.length = 0
+    captureRenewedToken({ headers: { get: () => old } } as any)
+    captureRenewedToken({ headers: { get: () => 'not-a-jwt' } } as any)
+    expect(getToken()).toBe(old)
+    expect(events).toEqual([])
+    window.removeEventListener('orbit:token-renewed', listener)
   })
 
   it('throws ApiError with backend detail', async () => {

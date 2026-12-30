@@ -49,5 +49,13 @@ export const useAuthStore = defineStore('auth', () => {
     user.value = null
   }
 
-  return { token, user, accounts, ready, login, loginDemo, loadAccounts, restore, logout }
+  /** 替换令牌（滑动续期 / 修改密码后换发新令牌）：只更新本地存储与响应式 token，不改变登录用户 */
+  function replaceToken(next: string) {
+    const val = String(next || '')
+    if (!val) return
+    setToken(val)
+    token.value = val
+  }
+
+  return { token, user, accounts, ready, login, loginDemo, loadAccounts, restore, logout, replaceToken }
 })

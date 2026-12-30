@@ -36,6 +36,8 @@ class User(Base):
     password_hash = Column(String(255), nullable=False)
     role = Column(String(30), nullable=False, default="member")  # platform_admin | firm_admin | member
     is_active = Column(Boolean, default=True)
+    # 登录令牌版本：写入 JWT 的 ver 声明；修改/重置密码或停用账号时递增，使旧令牌立即失效
+    token_version = Column(Integer, nullable=False, default=0)
     created_at = Column(DateTime, default=utcnow)
     firm = relationship("Firm", back_populates="users")
     agent_config = relationship("AgentConfig", uselist=False, back_populates="user", cascade="all, delete-orphan")

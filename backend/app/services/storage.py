@@ -966,6 +966,8 @@ def change_own_password(db: Session, user: User, old_password: str, new_password
     if verify_password(str(new_password), user.password_hash):
         raise HTTPException(status_code=422, detail="新密码不能与原密码相同")
     user.password_hash = hash_password(str(new_password))
+    # 递增令牌版本：修改密码后其他设备/旧令牌立即失效（当前设备由修改接口返回新令牌）
+    user.token_version = int(getattr(user, "token_version", 0) or 0) + 1
     db.add(AuditLog(firm_id=user.firm_id, user_id=user.id, action="user.change_password",
                     detail={"user_id": user.id}))
     db.commit()
@@ -1005,6 +1007,8 @@ def reset_user_password(db: Session, actor: User, target_id: int, password: str 
     if err:
         raise HTTPException(status_code=422, detail=err)
     target.password_hash = hash_password(new_password)
+    # 管理员重置密码后旧令牌立即失效
+    target.token_version = int(getattr(target, "token_version", 0) or 0) + 1
     db.add(AuditLog(
         firm_id=target.firm_id, user_id=actor.id, action="user.reset_password",
         detail={"user_id": target.id, "generated": generated},
@@ -1035,6 +1039,9 @@ def admin_update_user(db: Session, actor: User, target_id: int, payload: dict) -
             others = [u for u in _active_platform_admins(db) if u.id != target.id]
             if not others:
                 raise HTTPException(status_code=422, detail="至少保留一个启用的平台管理员")
+        if not is_active and target.is_active:
+            # 停用账号时递增令牌版本，防止重新启用后旧令牌复活
+            target.token_version = int(getattr(target, "token_version", 0) or 0) + 1
         target.is_active = bool(is_active)
     name = payload.get("name")
     if name is not None:

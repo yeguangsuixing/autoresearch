@@ -5,7 +5,7 @@ import os
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
@@ -541,7 +541,21 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             minimum_size=settings.gzip_minimum_bytes,
             compresslevel=settings.gzip_compress_level,
         )
-    app.add_middleware(CORSMiddleware, allow_origins=origins, allow_credentials=False, allow_methods=["*"], allow_headers=["*"])
+    app.add_middleware(
+        CORSMiddleware, allow_origins=origins, allow_credentials=False, allow_methods=["*"], allow_headers=["*"],
+        expose_headers=["X-Access-Token"],
+    )
+
+    @app.middleware("http")
+    async def _attach_renewed_token(request: Request, call_next):
+        # 滑动续期令牌：get_current_user 检测到令牌剩余有效期不足一半时签发新令牌，
+        # 暂存在 request.state.renewed_token；这里写入响应头供前端替换保存。
+        response = await call_next(request)
+        renewed = getattr(request.state, "renewed_token", None)
+        if renewed:
+            response.headers["X-Access-Token"] = renewed
+        return response
+
     app.include_router(router, prefix="/api/v1")
 
     @app.get("/healthz", include_in_schema=False)

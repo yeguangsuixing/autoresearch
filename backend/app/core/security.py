@@ -20,15 +20,30 @@ def verify_password(password: str, hashed: str) -> bool:
         return False
 
 
-def create_access_token(user_id: int, secret: str, minutes: int) -> str:
+def create_access_token(user_id: int, secret: str, minutes: int, token_version: int = 0) -> str:
     now = datetime.now(timezone.utc)
-    payload = {"sub": str(user_id), "iat": now, "exp": now + timedelta(minutes=minutes)}
+    payload = {
+        "sub": str(user_id),
+        "iat": now,
+        "exp": now + timedelta(minutes=minutes),
+        "ver": int(token_version or 0),
+    }
     return jwt.encode(payload, secret, algorithm="HS256")
 
 
-def decode_access_token(token: str, secret: str) -> int | None:
+def decode_access_token_payload(token: str, secret: str) -> dict | None:
+    """解码并校验令牌签名与 exp；无效/过期返回 None。"""
     try:
-        payload = jwt.decode(token, secret, algorithms=["HS256"])
+        return jwt.decode(token, secret, algorithms=["HS256"])
+    except Exception:
+        return None
+
+
+def decode_access_token(token: str, secret: str) -> int | None:
+    payload = decode_access_token_payload(token, secret)
+    if not payload:
+        return None
+    try:
         return int(payload["sub"])
     except Exception:
         return None

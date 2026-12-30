@@ -76,6 +76,7 @@ export function apiClientMock(overrides: ApiClientOverrides = {}): Record<string
     getApiBase: vi.fn(() => ''),
     getToken: vi.fn(() => ''),
     setToken: vi.fn(),
+    captureRenewedToken: vi.fn(),
     ApiError: MockApiError,
     request: vi.fn(),
     api,

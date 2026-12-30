@@ -56,6 +56,24 @@ export function setToken(token: string): void {
   }
 }
 
+const JWT_RE = /^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/
+
+/**
+ * 响应头 X-Access-Token 携带后端滑动续期的新令牌时：替换本地令牌并广播 orbit:token-renewed，
+ * 由 App 更新 auth store（触发 SSE 重连等）。非 JWT 形态或与当前令牌相同则忽略。
+ */
+export function captureRenewedToken(res: Response): void {
+  try {
+    const renewed = res.headers?.get?.('x-access-token') || ''
+    if (!renewed || !JWT_RE.test(renewed)) return
+    if (renewed === getToken()) return
+    setToken(renewed)
+    window.dispatchEvent(new CustomEvent('orbit:token-renewed', { detail: renewed }))
+  } catch {
+    /* ignore */
+  }
+}
+
 export class ApiError extends Error {
   status: number
   detail: any
@@ -78,6 +96,7 @@ export async function request<T = any>(method: string, path: string, body?: any,
     body: body === undefined ? undefined : JSON.stringify(body),
     signal: opts.signal,
   })
+  captureRenewedToken(res)
   let data: any = null
   const ct = res.headers.get('content-type') || ''
   if (ct.includes('application/json')) {
@@ -105,6 +124,7 @@ export const api = {
 }
 
 async function throwStreamError(res: Response): Promise<never> {
+  captureRenewedToken(res)
   let detail: any = res.statusText
   const ct = res.headers.get('content-type') || ''
   try {
@@ -182,6 +202,7 @@ export async function streamRequest(path: string, body: any, onEvent: (ev: any) 
   if (token) headers.Authorization = `Bearer ${token}`
   const res = await fetch(getApiBase() + '/api/v1' + path, { method: 'POST', headers, body: JSON.stringify(body ?? {}), signal: opts.signal })
   if (!res.ok) await throwStreamError(res)
+  captureRenewedToken(res)
   await consumeSSE(res, onEvent, opts.signal)
 }
 
@@ -195,6 +216,7 @@ export async function streamGet(path: string, onEvent: (ev: any) => void, opts: 
   if (token) headers.Authorization = `Bearer ${token}`
   const res = await fetch(getApiBase() + '/api/v1' + path, { method: 'GET', headers, signal: opts.signal })
   if (!res.ok) await throwStreamError(res)
+  captureRenewedToken(res)
   await consumeSSE(res, onEvent, opts.signal)
 }
 

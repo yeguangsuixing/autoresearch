@@ -653,6 +653,12 @@ async function onUnauthorized() {
   if (route.path !== '/login') await router.push('/login')
 }
 
+/** 后端响应头 X-Access-Token 下发滑动续期令牌：同步到 auth store（触发 SSE 重连等） */
+function onTokenRenewed(ev: Event) {
+  const detail = (ev as CustomEvent<string>).detail
+  if (typeof detail === 'string' && detail) auth.replaceToken(detail)
+}
+
 /* ---------- 待回答问题全局提醒 ---------- */
 
 const PENDING_POLL_MS = 30000
@@ -1668,6 +1674,7 @@ onMounted(async () => {
   window.addEventListener('resize', syncTopbarHeight)
   window.addEventListener('resize', onNavViewportResize)
   window.addEventListener('orbit:unauthorized', onUnauthorized)
+  window.addEventListener('orbit:token-renewed', onTokenRenewed)
   window.addEventListener('orbit:event', onOrbitEvent)
   document.addEventListener('mousedown', onPendingDocClick)
   window.addEventListener('keydown', onPendingDocKeydown)
@@ -1840,6 +1847,7 @@ onBeforeUnmount(() => {
   document.removeEventListener('visibilitychange', onVisibilityChange)
   stopSse?.()
   window.removeEventListener('orbit:unauthorized', onUnauthorized)
+  window.removeEventListener('orbit:token-renewed', onTokenRenewed)
   window.removeEventListener('orbit:event', onOrbitEvent)
   document.removeEventListener('mousedown', onPendingDocClick)
   window.removeEventListener('keydown', onPendingDocKeydown)
