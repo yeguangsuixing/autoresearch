@@ -17,6 +17,7 @@ const API_CLIENT_RUNTIME_EXPORTS = [
   'connectEvents',
   'getApiBase',
   'getToken',
+  'isPersistentToken',
   'request',
   'setToken',
   'streamGet',

@@ -11,7 +11,7 @@
     "publish-app-update": "node scripts/write-app-update.js",
     "gen-update-feed": "node scripts/gen-update-feed.js",
     "publish-release-dir": "node scripts/publish-release-dir.js",
-    "test": "node scripts/test-version-policy.js && node scripts/test-tray-layout.js && node scripts/test-update-feed.js && node scripts/test-notify-prefs.js && node scripts/test-publish-release-dir.js",
+    "test": "node scripts/test-version-policy.js && node scripts/test-tray-layout.js && node scripts/test-update-feed.js && node scripts/test-notify-prefs.js && node scripts/test-publish-release-dir.js && node scripts/test-token-persist.js",
     "start": "electron .",
     "dev": "npm run sync-ui && electron .",
     "dist": "npm run sync-ui && electron-builder",

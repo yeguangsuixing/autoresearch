@@ -1,6 +1,7 @@
 import { nextReconnectDelay } from '../utils/reconnect'
 
 const TOKEN_KEY = 'orbit_token'
+const SESSION_TOKEN_KEY = 'orbit_token_session'
 
 /**
  * API 基地址（默认空 = 同源相对路径，网页版/E2E 行为不变）。
@@ -18,10 +19,21 @@ export function getApiBase(): string {
 /**
  * 登录令牌存储：桌面端优先使用主进程安全存储（Electron safeStorage，经 orbitDesktop 同步读取），
  * 网页版或安全存储不可用时回退 localStorage。
+ *
+ * 「记住登录」勾选时：持久保存（桌面 safeStorage / 网页 localStorage）；
+ * 未勾选时：仅当前会话（桌面进程内存 / 网页 sessionStorage，关闭浏览器即清除）。
  */
 function desktopTokenBridge(): any {
   const desk = (window as any).orbitDesktop
   return desk && typeof desk.getToken === 'function' ? desk : null
+}
+
+function readSessionToken(): string {
+  try {
+    return sessionStorage.getItem(SESSION_TOKEN_KEY) || ''
+  } catch {
+    return ''
+  }
 }
 
 export function getToken(): string {
@@ -34,25 +46,65 @@ export function getToken(): string {
       /* ignore */
     }
   }
-  return localStorage.getItem(TOKEN_KEY) || ''
+  return localStorage.getItem(TOKEN_KEY) || readSessionToken()
 }
 
-export function setToken(token: string): void {
+/** 当前令牌是否“记住登录”的持久令牌（网页：localStorage；桌面：安全存储已落盘） */
+export function isPersistentToken(): boolean {
+  const desk = desktopTokenBridge()
+  if (desk && typeof desk.isTokenPersisted === 'function') {
+    try {
+      return Boolean(desk.isTokenPersisted())
+    } catch {
+      /* ignore */
+    }
+  }
+  try {
+    const current = getToken()
+    return !!current && localStorage.getItem(TOKEN_KEY) === current
+  } catch {
+    return false
+  }
+}
+
+/**
+ * 保存登录令牌。
+ * opts.remember === false：仅当前会话（桌面进程内存 / 网页 sessionStorage），关闭浏览器或应用即失效；
+ * opts.remember 为 true 或未指定：持久保存（桌面 safeStorage 落盘 / 网页 localStorage）。
+ */
+export function setToken(token: string, opts: { remember?: boolean } = {}): void {
+  const remember = opts.remember !== false
   const desk = desktopTokenBridge()
   if (desk) {
     try {
-      desk.setToken(token || '')
+      desk.setToken(token || '', { persist: remember })
     } catch {
       /* ignore */
     }
   }
   // 桌面端安全存储可用时不再把令牌落盘到 localStorage；否则（网页版/回退）照旧
   const storedInDesktop = Boolean(token && desk && typeof desk.isTokenStored === 'function' && desk.isTokenStored())
-  if (token) {
-    if (!storedInDesktop) localStorage.setItem(TOKEN_KEY, token)
-    else localStorage.removeItem(TOKEN_KEY)
-  } else {
-    localStorage.removeItem(TOKEN_KEY)
+  try {
+    if (!token) {
+      localStorage.removeItem(TOKEN_KEY)
+      sessionStorage.removeItem(SESSION_TOKEN_KEY)
+      return
+    }
+    if (storedInDesktop) {
+      localStorage.removeItem(TOKEN_KEY)
+      sessionStorage.removeItem(SESSION_TOKEN_KEY)
+      return
+    }
+    if (!remember) {
+      // 仅当前会话：关闭浏览器即清除，不落盘到 localStorage
+      sessionStorage.setItem(SESSION_TOKEN_KEY, token)
+      localStorage.removeItem(TOKEN_KEY)
+    } else {
+      localStorage.setItem(TOKEN_KEY, token)
+      sessionStorage.removeItem(SESSION_TOKEN_KEY)
+    }
+  } catch {
+    /* storage 不可用时忽略 */
   }
 }
 
@@ -61,13 +113,16 @@ const JWT_RE = /^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/
 /**
  * 响应头 X-Access-Token 携带后端滑动续期的新令牌时：替换本地令牌并广播 orbit:token-renewed，
  * 由 App 更新 auth store（触发 SSE 重连等）。非 JWT 形态或与当前令牌相同则忽略。
+ * 续期不改变存储位置：原“记住登录”令牌仍持久保存，原会话令牌仍只存当前会话。
  */
 export function captureRenewedToken(res: Response): void {
   try {
     const renewed = res.headers?.get?.('x-access-token') || ''
     if (!renewed || !JWT_RE.test(renewed)) return
     if (renewed === getToken()) return
-    setToken(renewed)
+    // 先判断原令牌是否持久，再替换；续期不改变“记住登录/仅当前会话”的存储方式
+    const persistent = isPersistentToken()
+    setToken(renewed, { remember: persistent })
     window.dispatchEvent(new CustomEvent('orbit:token-renewed', { detail: renewed }))
   } catch {
     /* ignore */

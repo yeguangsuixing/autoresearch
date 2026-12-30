@@ -1,6 +1,6 @@
 import { defineStore } from 'pinia'
 import { ref } from 'vue'
-import { api, setToken, getToken } from '../api/client'
+import { api, setToken, getToken, isPersistentToken } from '../api/client'
 import type { DemoAccount, User } from '../api/types'
 
 export const useAuthStore = defineStore('auth', () => {
@@ -9,16 +9,20 @@ export const useAuthStore = defineStore('auth', () => {
   const accounts = ref<DemoAccount[]>([])
   const ready = ref(false)
 
-  async function login(email: string, password: string) {
-    const res = await api.post<{ token: string; user: User }>('/auth/login', { email, password })
-    setToken(res.token)
+  /** 登录：rememberMe 未指定时沿用当前存储方式；勾选记住登录则签发长效令牌并持久保存 */
+  async function login(email: string, password: string, rememberMe?: boolean) {
+    const remember = rememberMe === undefined ? isPersistentToken() : rememberMe
+    const res = await api.post<{ token: string; user: User }>('/auth/login', {
+      email, password, remember_me: remember,
+    })
+    setToken(res.token, { remember })
     token.value = res.token
     user.value = res.user
     return res.user
   }
 
-  async function loginDemo(account: DemoAccount) {
-    return login(account.email, account.demo_password)
+  async function loginDemo(account: DemoAccount, rememberMe?: boolean) {
+    return login(account.email, account.demo_password, rememberMe)
   }
 
   async function loadAccounts() {
@@ -49,11 +53,12 @@ export const useAuthStore = defineStore('auth', () => {
     user.value = null
   }
 
-  /** 替换令牌（滑动续期 / 修改密码后换发新令牌）：只更新本地存储与响应式 token，不改变登录用户 */
+  /** 替换令牌（滑动续期 / 修改密码后换发新令牌）：只更新本地存储与响应式 token，不改变登录用户，
+   *  也沿用原来的“记住登录 / 仅当前会话”存储方式。 */
   function replaceToken(next: string) {
     const val = String(next || '')
     if (!val) return
-    setToken(val)
+    setToken(val, { remember: isPersistentToken() })
     token.value = val
   }
 

@@ -22,6 +22,10 @@
           密码
           <input v-model="password" data-testid="login-password" type="password" required placeholder="orbit123" autocomplete="current-password" />
         </label>
+        <label class="remember-row">
+          <input v-model="rememberMe" type="checkbox" data-testid="login-remember" />
+          <span>记住登录（30 天内无需重新登录；公共设备请勿勾选）</span>
+        </label>
         <p v-if="error" class="failure-box" role="alert" data-testid="login-error">{{ error }}</p>
         <button type="submit" class="primary" style="width: 100%; margin-top: 6px" data-testid="login-submit" :disabled="busy">
           {{ busy ? '登录中…' : '登录' }}
@@ -59,6 +63,7 @@ const router = useRouter()
 const auth = useAuthStore()
 const email = ref('')
 const password = ref('')
+const rememberMe = ref(false)
 const error = ref('')
 const busy = ref(false)
 
@@ -70,7 +75,7 @@ async function submit() {
   error.value = ''
   busy.value = true
   try {
-    await auth.login(email.value, password.value)
+    await auth.login(email.value, password.value, rememberMe.value)
     await router.push('/')
   } catch (e) {
     error.value = errText(e)
@@ -83,7 +88,7 @@ async function quickLogin(a: DemoAccount) {
   error.value = ''
   busy.value = true
   try {
-    await auth.loginDemo(a)
+    await auth.loginDemo(a, rememberMe.value)
     await router.push('/')
   } catch (e) {
     error.value = errText(e)

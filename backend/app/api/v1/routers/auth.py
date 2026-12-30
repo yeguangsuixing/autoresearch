@@ -26,6 +26,8 @@ router = APIRouter()
 class LoginBody(BaseModel):
     email: str
     password: str
+    # 记住登录：勾选时签发长效令牌（默认 30 天），由前端持久保存；未勾选时仅签发普通令牌
+    remember_me: bool = False
 
 
 class ChangePasswordBody(BaseModel):
@@ -97,8 +99,14 @@ def login(body: LoginBody, request: Request, db: Session = Depends(get_db)):
     user = db.scalar(select(User).where(User.email == email))
     if not user or not user.is_active or not verify_password(body.password, user.password_hash):
         raise HTTPException(status_code=401, detail="邮箱或密码错误")
+    settings = request.app.state.settings
+    minutes = (
+        int(getattr(settings, "remember_token_minutes", 0) or settings.access_token_minutes)
+        if body.remember_me
+        else settings.access_token_minutes
+    )
     token = create_access_token(
-        user.id, request.app.state.settings.jwt_secret, request.app.state.settings.access_token_minutes,
+        user.id, settings.jwt_secret, minutes,
         int(getattr(user, "token_version", 0) or 0),
     )
     return {"token": token, "user": _user_dto(db, user)}

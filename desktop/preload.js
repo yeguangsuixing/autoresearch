@@ -83,10 +83,11 @@ const api = {
       return ''
     }
   },
-  setToken: (token) => {
+  setToken: (token, opts) => {
     // 同步写（sendSync）确保同一调用栈里后续 isTokenStored 能拿到一致结果
+    // opts.persist=false 表示“未勾选记住登录”：令牌只留主进程内存，不落盘
     try {
-      ipcRenderer.sendSync('orbit:set-token-sync', token || '')
+      ipcRenderer.sendSync('orbit:set-token-sync', token || '', { persist: !(opts && opts.persist === false) })
     } catch {
       /* ignore */
     }
@@ -94,6 +95,13 @@ const api = {
   isTokenStored: () => {
     try {
       return Boolean(ipcRenderer.sendSync('orbit:get-token-sync'))
+    } catch {
+      return false
+    }
+  },
+  isTokenPersisted: () => {
+    try {
+      return Boolean(ipcRenderer.sendSync('orbit:is-token-persisted-sync'))
     } catch {
       return false
     }

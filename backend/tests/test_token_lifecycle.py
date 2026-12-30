@@ -75,6 +75,43 @@ def test_sliding_renewal_hands_out_new_token_when_half_lived(app, client):
     assert client.get("/api/v1/auth/me", headers={"Authorization": f"Bearer {renewed}"}).status_code == 200
 
 
+def test_login_remember_me_issues_long_lived_token(app, client):
+    from app.core.security import decode_access_token_payload
+    from tests.conftest import PW
+
+    settings = app.state.settings
+    r = client.post("/api/v1/auth/login", json={"email": "member1@test.local", "password": PW})
+    assert r.status_code == 200
+    normal = decode_access_token_payload(r.json()["token"], settings.jwt_secret)
+    assert abs((normal["exp"] - normal["iat"]) - settings.access_token_minutes * 60) <= 1
+
+    r = client.post("/api/v1/auth/login", json={"email": "member1@test.local", "password": PW, "remember_me": True})
+    assert r.status_code == 200
+    long_lived = decode_access_token_payload(r.json()["token"], settings.jwt_secret)
+    assert abs((long_lived["exp"] - long_lived["iat"]) - settings.remember_token_minutes * 60) <= 1
+    assert settings.remember_token_minutes > settings.access_token_minutes
+    assert int(long_lived["ver"]) == 0
+    # 长效令牌可用
+    h = {"Authorization": f"Bearer {r.json()['token']}"}
+    assert client.get("/api/v1/auth/me", headers=h).status_code == 200
+
+
+def test_sliding_renewal_keeps_remember_me_lifetime(app, client):
+    """“记住登录”的长效令牌续期后仍保持长效，不会被降回普通有效期。"""
+    settings = app.state.settings
+    remember_minutes = settings.remember_token_minutes
+    # 用掉 60% 的 30 天令牌（剩余 < 一半，触发续期）
+    payload = _payload_with_age(2, settings.jwt_secret, remember_minutes, int(remember_minutes * 60 * 0.6))
+    r = client.get("/api/v1/auth/me", headers={"Authorization": f"Bearer {payload}"})
+    assert r.status_code == 200, r.text
+    renewed = r.headers.get("x-access-token")
+    assert renewed
+    new_payload = decode_access_token_payload(renewed, settings.jwt_secret)
+    assert new_payload is not None
+    new_lifetime = new_payload["exp"] - new_payload["iat"]
+    assert new_lifetime >= remember_minutes * 60 * 0.99
+
+
 def _payload_with_age(user_id: int, secret: str, minutes: int, age_seconds: int) -> str:
     """签发一个 iat 在 age_seconds 之前、exp 在 total-age 之后的令牌（用于模拟已用掉一半以上有效期）。"""
     from datetime import datetime, timedelta, timezone

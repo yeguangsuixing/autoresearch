@@ -126,6 +126,8 @@ let config = {}
 // electron.safeStorage 可用时用 DPAPI 等系统密钥加密（enc:v1:...），不可用时明文存储并标记 enc 不可用
 const TOKEN_FILE = path.join(path.dirname(CONFIG_FILE), 'token.dat')
 let tokenCache = null
+// 当前 tokenCache 是否为“记住登录”的持久令牌（落盘 token.dat）；未勾选记住登录时为 false（仅进程内存）
+let tokenPersisted = false
 
 function readTokenFile() {
   try {
@@ -154,13 +156,18 @@ function loadToken() {
   return ''
 }
 
-function saveToken(token) {
+function saveToken(token, opts = {}) {
   tokenCache = String(token || '')
+  // “记住登录”：默认持久保存；不记住时只留在当前进程内存（清空本次退出前的 token.dat），
+  // 退出应用后不会自动登录，符合公共设备不记住登录的预期。
+  const persist = opts && opts.persist !== false
+  tokenPersisted = Boolean(tokenCache) && persist
   try {
     fs.mkdirSync(path.dirname(TOKEN_FILE), { recursive: true })
-    if (!tokenCache) {
+    if (!tokenCache || !persist) {
       if (fs.existsSync(TOKEN_FILE)) fs.unlinkSync(TOKEN_FILE)
-      return { stored: false, encrypted: false }
+      if (!tokenCache) return { stored: false, encrypted: false }
+      return { stored: false, encrypted: false, sessionOnly: true }
     }
     let encrypted = false
     let payload = 'plain:v1:' + tokenCache
@@ -176,6 +183,7 @@ function saveToken(token) {
     fs.writeFileSync(TOKEN_FILE, payload, 'utf8')
     return { stored: true, encrypted }
   } catch {
+    tokenPersisted = false
     return { stored: false, encrypted: false }
   }
 }
@@ -2671,7 +2679,8 @@ ipcMain.on('orbit:notify', (_event, payload) => {
 
 // 登录令牌安全存储（safeStorage 加密落盘到 token.dat；getToken 供 preload 同步读取）
 ipcMain.on('orbit:get-token-sync', (event) => { event.returnValue = tokenCache || '' })
-ipcMain.on('orbit:set-token-sync', (event, token) => { event.returnValue = saveToken(token) })
+ipcMain.on('orbit:is-token-persisted-sync', (event) => { event.returnValue = Boolean(tokenPersisted) })
+ipcMain.on('orbit:set-token-sync', (event, token, opts) => { event.returnValue = saveToken(token, opts || {}) })
 if (SMOKE_TEST && process.env.ORBIT_SMOKE_TOKEN) {
   // 令牌存储冒烟：写入测试令牌 -> 检查落盘格式 -> 重新读取 -> 清除
   setTimeout(() => {
@@ -2692,7 +2701,7 @@ if (SMOKE_TEST && process.env.ORBIT_SMOKE_TOKEN) {
     console.log('SMOKE_TOKEN_RESULT ' + JSON.stringify(tokenSmokeResult))
   }, 120)
 }
-ipcMain.handle('orbit:set-token', async (_event, token) => saveToken(token))
+ipcMain.handle('orbit:set-token', async (_event, token, opts) => saveToken(token, opts || {}))
 ipcMain.handle('orbit:token-info', async () => tokenSecurityInfo())
 
 ipcMain.handle('orbit:set-connection', async (_event, state) => setConnectionState(state))
@@ -3062,6 +3071,7 @@ ipcMain.handle('orbit:pick-directory', async () => {
 app.whenReady().then(async () => {
   config = loadConfig()
   tokenCache = loadToken()
+  tokenPersisted = Boolean(tokenCache)
   notifyPrefs = normalizeNotifyPrefs(config.notifyPrefs || {})
   applyInsecureTlsSetting()
   // 代理设置：显式配置的 HTTP/HTTPS 代理（config.proxyUrl 或 ORBIT_DESKTOP_PROXY）应用到默认会话

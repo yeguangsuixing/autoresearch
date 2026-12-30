@@ -15,6 +15,8 @@ class Settings(BaseSettings):
     jwt_secret: str = "orbit-dev-secret-change-me-please-0123456789"
     jwt_algorithm: str = "HS256"
     access_token_minutes: int = 60 * 24
+    # “记住登录”勾选时签发的长效令牌有效期（默认 30 天）；未勾选时使用 access_token_minutes
+    remember_token_minutes: int = 60 * 24 * 30
     fernet_secret: str = "orbit-dev-fernet-secret-change-me-0123456789"
     sim_autostart: bool = True
     sim_tick_seconds: float = 1.0

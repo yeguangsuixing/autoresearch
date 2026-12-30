@@ -1,10 +1,37 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { ApiError, api, bindDraftBreedEnvs, bindProjectBreedEnvs, bindProjectTestEnv, cancelExperimentAgentMessage, captureRenewedToken, checkProjectTests, exportDraftChat, exportExperimentAgent, exportExperimentReport, exportSubagent, getCoordinatorLlmRequests, getCoordinatorSummary, getDirectorLlmRequests, getDraftLlmRequests, getExperimentAgentLlmRequests, getSubagentLlmRequests, getDirectorSummary, getToken, request, requestExperimentAgentCompact, setToken, steerCoordinatorMessage, steerExperimentAgentMessage, streamRequest } from '../src/api/client'
+import { ApiError, api, bindDraftBreedEnvs, bindProjectBreedEnvs, bindProjectTestEnv, cancelExperimentAgentMessage, captureRenewedToken, checkProjectTests, exportDraftChat, exportExperimentAgent, exportExperimentReport, exportSubagent, getCoordinatorLlmRequests, getCoordinatorSummary, getDirectorLlmRequests, getDraftLlmRequests, getExperimentAgentLlmRequests, getSubagentLlmRequests, getDirectorSummary, getToken, isPersistentToken, request, requestExperimentAgentCompact, setToken, steerCoordinatorMessage, steerExperimentAgentMessage, streamRequest } from '../src/api/client'
 
 describe('api client', () => {
   afterEach(() => {
     vi.unstubAllGlobals()
     localStorage.clear()
+    sessionStorage.clear()
+  })
+
+  it('记住登录：勾选存 localStorage，未勾选只存 sessionStorage（关闭浏览器即失效）', () => {
+    setToken('remembered-token', { remember: true })
+    expect(getToken()).toBe('remembered-token')
+    expect(localStorage.getItem('orbit_token')).toBe('remembered-token')
+    expect(sessionStorage.getItem('orbit_token_session')).toBeNull()
+    expect(isPersistentToken()).toBe(true)
+
+    setToken('session-token', { remember: false })
+    expect(getToken()).toBe('session-token')
+    expect(localStorage.getItem('orbit_token')).toBeNull()
+    expect(sessionStorage.getItem('orbit_token_session')).toBe('session-token')
+    expect(isPersistentToken()).toBe(false)
+
+    // 未指定 remember 时沿用持久存储（兼容旧调用）
+    setToken('default-token')
+    expect(localStorage.getItem('orbit_token')).toBe('default-token')
+    expect(sessionStorage.getItem('orbit_token_session')).toBeNull()
+
+    // 清空令牌两种存储都清
+    setToken('x', { remember: false })
+    setToken('')
+    expect(getToken()).toBe('')
+    expect(localStorage.getItem('orbit_token')).toBeNull()
+    expect(sessionStorage.getItem('orbit_token_session')).toBeNull()
   })
 
   it('stores token and sends bearer header', async () => {
@@ -47,6 +74,23 @@ describe('api client', () => {
     expect(getToken()).toBe(old)
     expect(events).toEqual([])
     window.removeEventListener('orbit:token-renewed', listener)
+  })
+
+  it('会话令牌（未勾选记住登录）滑动续期后仍只保存在 sessionStorage，不升级为持久令牌', async () => {
+    const fresh = 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2Vzc2lvbg'
+    const old = 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.b2xk'
+    setToken(old, { remember: false })
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      headers: { get: (name: string) => (name.toLowerCase() === 'x-access-token' ? fresh : 'application/json') },
+      json: async () => ({ ok: 1 }),
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    await request('GET', '/healthz')
+    expect(getToken()).toBe(fresh)
+    expect(localStorage.getItem('orbit_token')).toBeNull()
+    expect(sessionStorage.getItem('orbit_token_session')).toBe(fresh)
+    expect(isPersistentToken()).toBe(false)
   })
 
   it('throws ApiError with backend detail', async () => {

@@ -1,4 +1,4 @@
-import { mount } from '@vue/test-utils'
+import { flushPromises, mount } from '@vue/test-utils'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { createPinia, setActivePinia } from 'pinia'
 
@@ -40,7 +40,7 @@ describe('登录页演示身份快捷登录', () => {
     const btn = wrapper.find('[data-testid="demo-account-1"]')
     expect(btn.exists()).toBe(true)
     await btn.trigger('click')
-    expect(spy).toHaveBeenCalledWith(expect.objectContaining({ email: 'lin@xinghe.example' }))
+    expect(spy).toHaveBeenCalledWith(expect.objectContaining({ email: 'lin@xinghe.example' }), false)
     wrapper.unmount()
   })
 
@@ -52,6 +52,37 @@ describe('登录页演示身份快捷登录', () => {
     const wrapper = mount(LoginView, { global: { plugins: [pinia] } })
     expect(wrapper.text()).not.toContain('演示身份快捷登录')
     expect(wrapper.text()).not.toContain('演示账号密码均为 orbit123')
+    wrapper.unmount()
+  })
+
+  it('「记住登录」默认不勾选；勾选后登录请求带 remember_me: true，快速登录同样带上', async () => {
+    const pinia = createPinia()
+    setActivePinia(pinia)
+    const auth = useAuthStore()
+    vi.mocked(api.get).mockResolvedValue([account(1)] as any)
+    await auth.loadAccounts()
+    vi.mocked(api.post).mockResolvedValueOnce({
+      token: 'tok', user: { id: 1, name: '林澈', email: 'lin@xinghe.example', role: 'firm_admin', firm_id: 1, firm_name: '星河智能', is_admin: true, is_platform_admin: false },
+    } as any)
+    const wrapper = mount(LoginView, { global: { plugins: [pinia] } })
+    await flushPromises()
+    const checkbox = wrapper.find('[data-testid="login-remember"]')
+    expect(checkbox.exists()).toBe(true)
+    expect((checkbox.element as HTMLInputElement).checked).toBe(false)
+    // 不勾选：remember_me false
+    await wrapper.find('[data-testid="login-email"]').setValue('lin@xinghe.example')
+    await wrapper.find('[data-testid="login-password"]').setValue('orbit123')
+    await wrapper.find('form').trigger('submit')
+    await flushPromises()
+    expect(api.post).toHaveBeenCalledWith('/auth/login', { email: 'lin@xinghe.example', password: 'orbit123', remember_me: false })
+
+    // 勾选后演示快捷登录：loginDemo 收到 rememberMe=true
+    vi.mocked(api.post).mockResolvedValueOnce({ token: 'tok2', user: { id: 1 } } as any)
+    await checkbox.setValue(true)
+    const spy = vi.spyOn(auth, 'loginDemo')
+    await wrapper.find('[data-testid="demo-account-1"]').trigger('click')
+    await flushPromises()
+    expect(spy).toHaveBeenCalledWith(expect.objectContaining({ email: 'lin@xinghe.example' }), true)
     wrapper.unmount()
   })
 })

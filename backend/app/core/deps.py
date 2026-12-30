@@ -48,6 +48,7 @@ def maybe_renew_token(request: Request, user: User, payload: dict | None) -> Non
     由应用级中间件写入响应头 X-Access-Token 供前端替换保存。"""
     settings = request.app.state.settings
     minutes = int(getattr(settings, "access_token_minutes", 0) or 0)
+    remember_minutes = int(getattr(settings, "remember_token_minutes", 0) or 0)
     if minutes <= 0 or not payload:
         return
     try:
@@ -62,8 +63,12 @@ def maybe_renew_token(request: Request, user: User, payload: dict | None) -> Non
     # 只在已经用掉一半以上有效期后续期，避免每个请求都刷新令牌
     if remaining >= lifetime / 2:
         return
+    # 续期保持原令牌的寿命类型：“记住登录”的长效令牌续期后仍为长效令牌，
+    # 普通令牌续期后仍为普通有效期，不会被悄悄升/降级。
+    cap = max(minutes, remember_minutes)
+    keep_minutes = max(1, min(cap, int(round(lifetime / 60))))
     request.state.renewed_token = create_access_token(
-        user.id, settings.jwt_secret, minutes, int(getattr(user, "token_version", 0) or 0),
+        user.id, settings.jwt_secret, keep_minutes, int(getattr(user, "token_version", 0) or 0),
     )
 
 
