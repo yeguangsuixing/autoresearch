@@ -444,9 +444,10 @@
 </template>
 
 <script setup lang="ts">
-import { computed, nextTick, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus/es/components/message/index'
 import { api, exportExperimentReport } from '../api/client'
+import { usePolling, type PollingController } from '../utils/usePolling'
 import { downloadTextFile } from '../utils/download'
 import { copyCodeFromClick } from '../utils/clipboard'
 import type { ReportBlock, ReportData } from '../api/types'
@@ -481,6 +482,11 @@ const loading = ref(false)
 const exporting = ref(false)
 const exportError = ref('')
 let exportSeq = 0
+/** 报告加载请求序号：主动打开 / 轮询静默刷新共用，旧响应返回时不再覆盖（防跨实验竞态） */
+let loadSeq = 0
+/** live 报告轮询控制器与间隔：与项目里其他实时面板（usePolling 默认值）对齐，5 秒 */
+let livePoller: PollingController | null = null
+const REPORT_LIVE_POLL_INTERVAL = 5000
 
 // 指标定义：优先使用外部传入（目标/项目），其次报告 DTO 自带；都没有时按 legacy 格式显示
 const metricDefs = computed<any[]>(() => {
@@ -604,6 +610,7 @@ watch(
   ([open, id]) => {
     if (open && id) {
       currentId.value = Number(id)
+      stopLivePolling()
       load()
     }
   },
@@ -617,26 +624,66 @@ watch(
     if (!open) {
       agentOpen.value = false
       invalidateExport()
+      stopLivePolling()
     }
   },
 )
 
-async function load() {
+// 运行中（live）报告：抽屉打开期间轮询静默刷新，实验结束后切换为终态报告并停止轮询
+function stopLivePolling() {
+  livePoller?.stop()
+  livePoller = null
+}
+
+function syncLivePolling() {
+  const live = report.value?.header?.live === true
+  if (!props.modelValue || !currentId.value || !live) {
+    stopLivePolling()
+    return
+  }
+  if (livePoller?.isRunning()) return
+  livePoller = usePolling(
+    async () => {
+      if (!props.modelValue || document.hidden) return
+      await load({ silent: true })
+    },
+    { interval: REPORT_LIVE_POLL_INTERVAL, immediate: false },
+  )
+  livePoller.start()
+}
+
+async function load(opts: { silent?: boolean } = {}) {
   if (!currentId.value) return
-  invalidateExport()
-  loading.value = true
-  error.value = ''
+  const silent = opts.silent === true
+  // 静默刷新与主动加载共用同一请求序号：旧响应返回时不覆盖后续加载/新实验
+  const seq = ++loadSeq
+  const id = Number(currentId.value)
+  if (!silent) {
+    invalidateExport()
+    loading.value = true
+    error.value = ''
+  }
   try {
-    report.value = await api.get<ReportData>(`/experiments/${currentId.value}/report`)
-    if (panelRef.value) panelRef.value.scrollTop = 0
-    await nextTick()
-    const hasAudio = (report.value?.sections || []).some((s) => (s.blocks || []).some((b) => b.type === 'domain' && b.domain === 1))
-    // 仅模拟模式绘制合成波形（不播放音频）；真实/未知模式不触碰合成音频
-    if (hasAudio && isSim.value) sound(true, false)
+    const data = await api.get<ReportData>(`/experiments/${id}/report`)
+    if (seq !== loadSeq || !props.modelValue || Number(currentId.value) !== id) return
+    report.value = data
+    if (!silent) {
+      if (panelRef.value) panelRef.value.scrollTop = 0
+      await nextTick()
+      const hasAudio = (report.value?.sections || []).some((s) => (s.blocks || []).some((b) => b.type === 'domain' && b.domain === 1))
+      // 仅模拟模式绘制合成波形（不播放音频）；真实/未知模式不触碰合成音频
+      if (hasAudio && isSim.value) sound(true, false)
+    } else {
+      await nextTick()
+    }
+    // live 报告继续轮询；终态报告刷新后即停止（每轮 tick 结束后由 usePolling 决定是否排下一次）
+    if (report.value?.header?.live !== true) stopLivePolling()
+    else syncLivePolling()
   } catch (e) {
-    error.value = errText(e)
+    if (seq !== loadSeq || !props.modelValue || Number(currentId.value) !== id) return
+    if (!silent) error.value = errText(e)
   } finally {
-    loading.value = false
+    if (!silent) loading.value = false
   }
 }
 
@@ -714,6 +761,11 @@ function jumpTo(expId: number | null | undefined) {
   currentId.value = expId
   load()
 }
+
+// 组件卸载时停止 live 轮询（usePolling 自带 onScopeDispose，这里兜底置空引用）
+onBeforeUnmount(() => {
+  stopLivePolling()
+})
 
 function authorClass(author: string) {
   return author === 'coordinator' ? 'co' : author === 'executor' ? 'ex' : 'ver'
