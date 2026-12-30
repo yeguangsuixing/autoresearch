@@ -425,7 +425,9 @@
       <div v-if="cancelQueuedError" class="failure-box" role="alert" data-testid="director-chat-queue-cancel-error">{{ cancelQueuedError }}</div>
     </div>
 
-    <button v-if="!follow" type="button" class="small chat-back-latest" data-testid="director-chat-back-latest" @click="followToLatest">回到最新 ↓</button>
+    <div v-if="!follow" class="chat-back-latest-row" data-testid="director-chat-back-latest-row">
+      <button type="button" class="small chat-back-latest" data-testid="director-chat-back-latest" @click="followToLatest">回到最新 ↓</button>
+    </div>
 
     <div v-if="context || compression" class="director-metrics" data-testid="director-metrics">
       <ContextMeter
@@ -2422,7 +2424,8 @@ onBeforeUnmount(() => {
 .director-thread { margin-top: 10px; height: clamp(260px, 42vh, 520px); overflow-y: auto; border: 1px solid #e2e9f4; border-radius: 12px; overscroll-behavior: contain; }
 .msg.chat-cv, .director-system-note.chat-cv, .turn-queued.chat-cv { content-visibility: auto; contain-intrinsic-size: auto 80px; }
 .chat-load-earlier { display: flex; justify-content: center; margin: 0 0 10px; }
-.chat-back-latest { display: block; margin: 6px 0 0 auto; }
+.chat-back-latest-row { display: flex; justify-content: center; align-items: center; margin-top: 6px; }
+.chat-back-latest { flex: none; }
 .agent-missing { margin: 8px 2px 4px; padding: 8px 12px; border: 1px solid #f0d49a; border-radius: 10px; background: #fff8e8; color: #8a5a00; font-size: 12.5px; line-height: 1.6; display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
 .pending-chip { display: inline-flex; align-items: center; background: #eef2f8; border: 1px solid #d9e2ee; color: #52657d; border-radius: 999px; padding: 1px 8px; font-size: 10.5px; line-height: 1.6; white-space: nowrap; }
 .director-system-note { display: flex; align-items: baseline; gap: 8px; margin: 0 0 8px; padding: 4px 8px; border-radius: 8px; background: #f4f6f9; color: #52657d; font-size: 12.5px; line-height: 1.6; }

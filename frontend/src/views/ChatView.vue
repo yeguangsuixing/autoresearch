@@ -453,7 +453,9 @@
           </div>
         </div>
 
-        <button v-if="!followChat" type="button" class="small chat-back-latest" data-testid="chat-back-latest" @click="followToLatest">回到最新 ↓</button>
+        <div v-if="!followChat" class="chat-back-latest-row" data-testid="chat-back-latest-row">
+          <button type="button" class="small chat-back-latest" data-testid="chat-back-latest" @click="followToLatest">回到最新 ↓</button>
+        </div>
         <p v-if="editError && !editSaving && editingMsgIndex === null" class="failure-box msg-edit-error" role="alert" data-testid="draft-chat-edit-error" style="margin-top: 8px">{{ editError }}</p>
 
         <div class="composer">
@@ -3254,7 +3256,8 @@ onBeforeUnmount(() => {
 .chat-confirm-btn {
   width: 100%;
 }
-.chat-back-latest { display: block; margin: 6px 0 0 auto; }
+.chat-back-latest-row { display: flex; justify-content: center; align-items: center; margin-top: 6px; }
+.chat-back-latest { flex: none; }
 .confirm-success-banner {
   display: flex;
   align-items: center;

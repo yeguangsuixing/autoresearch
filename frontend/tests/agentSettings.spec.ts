@@ -185,6 +185,9 @@ describe('AgentSettings 多平台多模型（模型管理 / 模型用途 / 多�
     expect(wrapper.find('[data-testid="opt-role-model-director"]').exists()).toBe(false)
     expect(wrapper.find('[data-testid="provider-api-key-0"]').attributes('placeholder')).toContain('留空表示保持现有密钥')
     expect(wrapper.find('[data-testid="provider-key-saved-0"]').text()).toContain('****aaaa')
+    // 默认不跳过 HTTPS 证书校验
+    expect(wrapper.find('[data-testid="provider-skip-tls-0"]').exists()).toBe(true)
+    expect((wrapper.find('[data-testid="provider-skip-tls-0"]').element as HTMLInputElement).checked).toBe(false)
   })
 
   it('一个平台可添加多个模型，可添加/移除多个平台并保存完整 providers/purposes/routing 载荷', async () => {
@@ -379,13 +382,42 @@ describe('AgentSettings 多平台多模型（模型管理 / 模型用途 / 多�
     await flushPromises()
     expect(api.post).toHaveBeenCalledWith('/me/agent-config/test', {
       base_url: 'https://api-b.example.invalid/v1', model: 'model-b-1', api_key: undefined,
-      provider_id: 'prv_b', thinking_mode: 'default',
+      provider_id: 'prv_b', skip_tls_verify: false, thinking_mode: 'default',
     })
     expect(wrapper.find('[data-testid="model-test-result-1-0"]').text()).toContain('连接成功 · model-b-1 · 23 ms')
     vi.mocked(api.post).mockResolvedValueOnce({ ok: false, latency_ms: 10, model: 'bad', reply: '', error: 'HTTP 401：unauthorized' } as any)
     await wrapper.find('[data-testid="model-test-0-0"]').trigger('click')
     await flushPromises()
     expect(wrapper.find('[data-testid="model-test-result-0-0"]').text()).toContain('连接失败：HTTP 401')
+  })
+
+  it('平台可勾选「跳过 HTTPS 证书校验」：回显、连接测试与保存载荷均携带', async () => {
+    const wrapper = await mountMulti({
+      providers: [
+        {
+          id: 'prv_a', name: '平台 A', preset_id: null, base_url: 'https://self-signed.example.invalid/v1',
+          has_api_key: true, api_key_masked: '****aaaa', skip_tls_verify: true,
+          models: [{ id: 'mdl_a1', model: 'model-a-1', context_tokens: 64000 }],
+        },
+      ],
+      purposes: { default_model_id: 'mdl_a1', compact_model_id: null, fallback_model_ids: [] },
+      routing: { routing_mode: 'single', routes: {} },
+    })
+    const checkbox = wrapper.find('[data-testid="provider-skip-tls-0"]')
+    expect((checkbox.element as HTMLInputElement).checked).toBe(true)
+    expect(wrapper.find('[data-testid="provider-skip-tls-hint-0"]').text()).toContain('中间人风险')
+    // 当前勾选状态随测试连接请求一起发送
+    vi.mocked(api.post).mockResolvedValueOnce({ ok: true, latency_ms: 12, model: 'model-a-1', reply: 'OK', error: '' } as any)
+    await wrapper.find('[data-testid="model-test-0-0"]').trigger('click')
+    await flushPromises()
+    expect(api.post).toHaveBeenCalledWith('/me/agent-config/test', expect.objectContaining({
+      provider_id: 'prv_a', model: 'model-a-1', skip_tls_verify: true,
+    }))
+    // 关闭后保存：载荷带 skip_tls_verify: false
+    await checkbox.setValue(false)
+    await wrapper.find('form').trigger('submit')
+    await flushPromises()
+    expect(sentPut().providers[0].skip_tls_verify).toBe(false)
   })
 
   it('旧配置只返回 base_url/model/compact_model/fallback_models/role_models 时，合成单平台多模型并保留用途与路由', async () => {

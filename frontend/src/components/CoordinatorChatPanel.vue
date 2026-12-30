@@ -594,7 +594,9 @@
         </div>
         <div v-if="cancelQueuedError" class="failure-box" role="alert" data-testid="goal-chat-queue-cancel-error">{{ cancelQueuedError }}</div>
       </div>
-      <button v-if="!followChat" class="small chat-back-latest" data-testid="goal-chat-back-latest" @click="followToLatestChat">回到最新 ↓</button>
+      <div v-if="!followChat" class="chat-back-latest-row" data-testid="goal-chat-back-latest-row">
+        <button type="button" class="small chat-back-latest" data-testid="goal-chat-back-latest" @click="followToLatestChat">回到最新 ↓</button>
+      </div>
       <div
         v-if="chatLoadError && (chatMessages.length || chatNotices.length) && !chatSending"
         class="failure-box chat-refresh-error"
@@ -3216,7 +3218,8 @@ function openSubagent(id: number | null | undefined) {
 .goal-chat-thread .msg.chat-cv,
 .goal-chat-thread .chat-event.chat-cv { content-visibility: auto; contain-intrinsic-size: auto 80px; }
 .chat-load-earlier { display: flex; justify-content: center; margin: 0 0 10px; }
-.chat-back-latest { flex: none; margin-top: 6px; }
+.chat-back-latest-row { flex: none; display: flex; justify-content: center; align-items: center; padding: 6px 0 2px; }
+.chat-back-latest { flex: none; }
 .goal-chat-entry { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 16px; margin-bottom: 12px; padding: 11px 14px; border: 1px solid #e2e9f4; border-radius: 12px; background: #fbfdff; }
 .goal-chat-entry-text { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
 .goal-chat-entry-text b { color: #1c2f4a; }

@@ -2173,7 +2173,10 @@ def _compaction_client(llm: LLMClient, compact_model: str | None = None) -> LLMC
         base_url = str(target.get("base_url") or "").strip() or llm.base_url
         api_key = str(target.get("api_key") or "")
         # 压缩模型失败时优先回到当前主模型（可能属于不同平台）
-        fallback_targets = [{"model": llm.model, "base_url": llm.base_url, "api_key": llm.api_key}]
+        fallback_targets = [{
+            "model": llm.model, "base_url": llm.base_url, "api_key": llm.api_key,
+            "verify_tls": bool(getattr(llm, "verify_tls", True)),
+        }]
         return LLMClient(
             base_url, api_key, model,
             timeout=llm.timeout,
@@ -2185,6 +2188,7 @@ def _compaction_client(llm: LLMClient, compact_model: str | None = None) -> LLMC
             fallback_targets=fallback_targets,
             model_targets=targets,
             routing_context=getattr(llm, "routing_context", None),
+            verify_tls=not bool(target.get("skip_tls_verify")),
         )
     model = raw_ref or llm.model
     # 压缩模型失败时可降级：优先回到主模型，其次主模型配置的备用模型
@@ -2202,6 +2206,7 @@ def _compaction_client(llm: LLMClient, compact_model: str | None = None) -> LLMC
         fallback_models=fallback or None,
         model_targets=targets or None,
         routing_context=getattr(llm, "routing_context", None),
+        verify_tls=bool(getattr(llm, "verify_tls", True)),
     )
 
 

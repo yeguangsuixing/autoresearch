@@ -151,6 +151,32 @@ describe('ChatView 长对话渲染窗口（默认只渲染最近 60 条 + 加载
     wrapper.unmount()
   })
 
+  it('「回到最新」单独放在滚动区域下方的独立行为容器内，不在滚动容器里、不侵占滚动条', async () => {
+    const wrapper = await mountChat(draftDto({ messages: messagesOf(10) }))
+    const thread = wrapper.find('[data-testid="chat-thread"]')
+    const el = thread.element as HTMLElement
+    Object.defineProperty(el, 'scrollHeight', { configurable: true, value: 1000 })
+    Object.defineProperty(el, 'clientHeight', { configurable: true, value: 400 })
+    expect(wrapper.find('[data-testid="chat-back-latest"]').exists()).toBe(false)
+
+    el.scrollTop = 0
+    await thread.trigger('scroll')
+    await nextTick()
+    const backBtn = wrapper.find('[data-testid="chat-back-latest"]')
+    const backRow = wrapper.find('[data-testid="chat-back-latest-row"]')
+    expect(backBtn.exists()).toBe(true)
+    expect(backRow.exists()).toBe(true)
+    expect(el.contains(backBtn.element)).toBe(false)
+    expect(backBtn.element.parentElement).toBe(backRow.element)
+    expect(thread.element.nextElementSibling).toBe(backRow.element)
+
+    await backBtn.trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="chat-back-latest"]').exists()).toBe(false)
+    expect(el.scrollTop).toBe(1000)
+    wrapper.unmount()
+  })
+
   it('流式输出节流渲染：高频 delta 合并，最终文本完整', async () => {
     vi.useFakeTimers()
     const stream = deferred<void>()

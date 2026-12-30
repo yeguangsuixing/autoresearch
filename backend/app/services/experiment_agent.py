@@ -2535,6 +2535,13 @@ def experiment_workspace_agent(
         return content
 
     loop_guard = agent_loop_guard.LoopGuard(surface="experiment_workspace_agent")
+    # 流式重复自动重试：思考 / 正文尾部重复多为模型瞬态故障，命中后丢弃本轮增量并重发请求，
+    # 连续命中超过上限才按原 LoopGuardStop 路径中止会话。
+    # 计数规则：只在「连续命中」时累进 —— 正常完成一次响应或正常完成一整轮即清零，
+    # 避免长会话被一次性配额杀死。
+    stream_retry_enabled = bool(getattr(settings, "agent_stream_loop_retry_enabled", True))
+    stream_retry_max = max(0, int(getattr(settings, "agent_stream_loop_retry_max", 2) or 0))
+    stream_retry_hits = 0
     try:
         while True:
             if max_rounds > 0 and rounds >= max_rounds and not supervise_active:
@@ -2615,43 +2622,125 @@ def experiment_workspace_agent(
                 _update_ctx()
                 continue
             stream_steered = False
-            for kind, payload in client.chat_stream(
-                messages, tools=tools, temperature=float(opts["temperature"]), max_tokens=max_tokens,
-                on_empty_retry=_trace_empty_retry, observer=recorder.observer,
-            ):
-                # 流式每段到达（处理前）先检查停止 / 插队：避免把插队后的后续分片并入本轮内容；
-                # 停止优先（_raise_if_stopped 先抛 ExperimentAgentStopped）
-                _raise_if_stopped()
-                if experiment_trace.steer_requested(exp.id):
-                    stream_steered = True
-                    break
-                if kind == "reasoning":
-                    reasoning += payload
-                    final_reasoning = reasoning
-                    stream_trace.push("reasoning", reasoning)
-                    _loop_info = stream_guard.feed("reasoning", payload)
-                    if _loop_info:
-                        raise agent_loop_guard.LoopGuardStop(
-                            agent_loop_guard.stream_stop_decision("reasoning", _loop_info)
-                        )
-                elif kind == "text":
-                    content += payload
-                    final_content = content
-                    stream_trace.push("text", content)
-                    _loop_info = stream_guard.feed("text", payload)
-                    if _loop_info:
-                        raise agent_loop_guard.LoopGuardStop(
-                            agent_loop_guard.stream_stop_decision("text", _loop_info)
-                        )
-                elif kind == "done":
-                    for _loop_ch in ("reasoning", "text"):
-                        _loop_info = stream_guard.finish(_loop_ch)
+            # 流式重复自动重试：同一轮内命中 reasoning/text 尾部重复时丢弃本轮增量并重发请求
+            #（最多连续 stream_retry_max 次），超限或关闭开关时按原 LoopGuardStop 路径中止会话。
+            # 停止优先（循环内部 _raise_if_stopped 抛 ExperimentAgentStopped），插队按现有逻辑处理（不计入重试）。
+            stream_retry_hit = False
+            stream_retry_decision = agent_loop_guard.LoopGuardDecision()
+            stream_retry_hint = None
+            for _stream_attempt in range(stream_retry_max + 1) if stream_retry_enabled else range(1):
+                stream_retry_hit = False
+                reasoning = ""
+                content = ""
+                final_reasoning = ""
+                final_content = ""
+                final = None
+                stream_steered = False
+                stream_guard = agent_loop_guard.StreamRepetitionGuard()
+                if _stream_attempt:
+                    # 重试前再次检查停止 / 插队：停止优先；被插队则按现有插队逻辑收尾
+                    _raise_if_stopped()
+                    if experiment_trace.steer_requested(exp.id):
+                        _steer_outcome(0, 0)
+                        _update_ctx()
+                        break
+                    # 注入一次性纠正提醒：明确上轮输出已丢弃、要求简洁直接行动，避免模型沿原轨迹再次重复
+                    stream_retry_hint = {
+                        "role": "user",
+                        "content": (
+                            "平台检测到你上一轮的输出出现了内容重复，该输出已被丢弃（不计入对话）。"
+                            "请直接继续当前任务：不要复述之前的内容，简洁给出下一步动作或工具调用。"
+                        ),
+                    }
+                    messages.append(stream_retry_hint)
+                for kind, payload in client.chat_stream(
+                    messages, tools=tools, temperature=float(opts["temperature"]), max_tokens=max_tokens,
+                    on_empty_retry=_trace_empty_retry, observer=recorder.observer,
+                ):
+                    # 流式每段到达（处理前）先检查停止 / 插队：避免把插队后的后续分片并入本轮内容；
+                    # 停止优先（_raise_if_stopped 先抛 ExperimentAgentStopped）
+                    _raise_if_stopped()
+                    if experiment_trace.steer_requested(exp.id):
+                        stream_steered = True
+                        break
+                    if kind == "reasoning":
+                        reasoning += payload
+                        final_reasoning = reasoning
+                        stream_trace.push("reasoning", reasoning)
+                        _loop_info = stream_guard.feed("reasoning", payload)
                         if _loop_info:
-                            raise agent_loop_guard.LoopGuardStop(
-                                agent_loop_guard.stream_stop_decision(_loop_ch, _loop_info)
-                            )
-                    final = payload
-                _raise_if_stopped()
+                            stream_retry_decision = agent_loop_guard.stream_stop_decision("reasoning", _loop_info)
+                            stream_retry_hit = True
+                            break
+                    elif kind == "text":
+                        content += payload
+                        final_content = content
+                        stream_trace.push("text", content)
+                        _loop_info = stream_guard.feed("text", payload)
+                        if _loop_info:
+                            stream_retry_decision = agent_loop_guard.stream_stop_decision("text", _loop_info)
+                            stream_retry_hit = True
+                            break
+                    elif kind == "done":
+                        for _loop_ch in ("reasoning", "text"):
+                            _loop_info = stream_guard.finish(_loop_ch)
+                            if _loop_info:
+                                stream_retry_decision = agent_loop_guard.stream_stop_decision(_loop_ch, _loop_info)
+                                stream_retry_hit = True
+                                break
+                        if stream_retry_hit:
+                            break
+                        final = payload
+                    _raise_if_stopped()
+                if stream_steered:
+                    # 重试等待期间被插队：先弹出一次性提醒（插队走现有收尾，不进入下一 attempt）
+                    if stream_retry_hint is not None:
+                        messages.remove(stream_retry_hint)
+                    break
+                if not stream_retry_hit:
+                    # 本轮响应正常结束（含空响应交给后面的空内容重试）：清零连续命中计数，
+                    # 并弹出一次性重试提醒（不留在会话历史，避免污染后续轮次）
+                    stream_retry_hits = 0
+                    if stream_retry_hint is not None:
+                        messages.remove(stream_retry_hint)
+                    break
+                # 本次重试仍命中：弹出本 attempt 的提醒，下一 attempt 会注入新的提醒
+                if stream_retry_hint is not None:
+                    messages.remove(stream_retry_hint)
+                    stream_retry_hint = None
+                stream_retry_hits += 1
+                if _stream_attempt >= stream_retry_max or not stream_retry_enabled:
+                    # 自动重试次数用尽：按原路径中止会话（error 会带 incident 路径与重试信息）
+                    raise agent_loop_guard.LoopGuardStop(stream_retry_decision)
+                # 本轮作废：不把重复内容写入 messages，也不把本轮 assistant 增量写入事件流；
+                # 事件流记录一次重试状态（含事故留痕），然后重新发起本请求
+                # incident 记录复用 LoopGuardStop 异常（record_incident 需要异常对象的 traceback），
+                # message 与 decision 保持一致
+                _retry_exc = agent_loop_guard.LoopGuardStop(stream_retry_decision)
+                incident_path = _record_incident("experiment_workspace_agent_loop_guard", _retry_exc)
+                try:
+                    stream_trace.finish("reasoning", "", meta={"discarded": True})
+                    stream_trace.finish("text", "", meta={"discarded": True})
+                except Exception:  # noqa: BLE001 清理流式事件失败不影响重试
+                    log.exception("finish stream trace on stream retry failed #%s", exp.id)
+                experiment_trace.append_event(
+                    db, exp.id, "status",
+                    content=(
+                        f"检测到{'思考' if stream_retry_decision.details.get('channel') == 'reasoning' else '输出'}"
+                        f"内容重复，已自动重试第 {stream_retry_hits}/{stream_retry_max} 次"
+                    ),
+                    meta={
+                        "kind": "stream_retry", "attempt": stream_retry_hits, "limit": stream_retry_max,
+                        "channel": stream_retry_decision.details.get("channel"),
+                        "pattern": stream_retry_decision.pattern,
+                        "details": stream_retry_decision.details,
+                        "incident_log": incident_path or "",
+                    },
+                )
+                log.warning(
+                    "执行者 Agent（实验 #%s）流式重复命中，自动重试第 %d/%d 次",
+                    getattr(exp, "serial", None), stream_retry_hits, stream_retry_max,
+                )
             if stream_steered:
                 # 插队打断当前生成：保留已生成的部分正文（事件 meta 标 steered），不停止会话，
                 # 立刻进入下一轮（下一轮开头 _inject_queued 会取走排队中的插队消息）
@@ -2928,7 +3017,10 @@ def experiment_workspace_agent(
         experiment_trace.clear_steer_signal(exp.id)
     except agent_loop_guard.LoopGuardStop as exc:
         incident_path = _record_incident("experiment_workspace_agent_loop_guard", exc)
-        error = llm_incidents.with_log_path(str(exc), incident_path)
+        retry_note = (
+            f"（已自动重试 {stream_retry_hits} 次仍重复）" if stream_retry_hits > 0 else ""
+        )
+        error = llm_incidents.with_log_path(f"{exc}{retry_note}", incident_path)
     except LLMError as exc:
         incident_path = _record_incident("experiment_workspace_agent", exc)
         if experiment_trace.stop_requested(exp.id):
