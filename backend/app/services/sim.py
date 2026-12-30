@@ -946,6 +946,12 @@ def settle_repeat_group(session: Session, goal: Goal, group_serial: int, exps: l
         code=f"K-{goal.id:02d}-{int(group_serial)}", kind=lesson_type, content=content,
         credibility=(f"中（{total} 次重复，中位数）" if k == total else f"低（{k}/{total} 次完成，中位数）"),
     ))
+    # 快照语义：组判定完成后把组长报告依赖的易变数据固化（知识库条目 / checkpoint / 历史统计 / 后续引用）
+    try:
+        session.flush()
+        _freeze_report(session, goal, leader, exps, result=label)
+    except Exception:  # noqa: BLE001 固化失败不阻断组结算，报告读取端会回退并标注
+        log.warning("freeze repeat leader report failed goal=%s group=%s", goal.id, group_serial, exc_info=True)
     if full and better and has_baseline(med) and fits(goal, med, med_tm) and goal.state != "已终止":
         goal.state = "达标收尾"
     _goal_log_insert(goal, f"重复组 #{group_serial} 判定 · {label} · {stats or '无有效指标'}", dedupe=True)
@@ -1168,6 +1174,12 @@ def finish_experiment(session: Session, goal: Goal, exp: Experiment, exps: list[
             existing = session.scalar(select(Checkpoint).where(Checkpoint.experiment_id == exp.id))
             if not existing:
                 session.add(Checkpoint(firm_id=goal.firm_id, experiment_id=exp.id, path=path, size_mb=round(size, 1), protected=True))
+    if not in_group:
+        # 快照语义：知识库条目 / checkpoint / 历史实验统计在收口时刻固化到 exp.report_frozen，
+        # 之后知识库被编辑、checkpoint 清理或后续新实验都不再牵连本实验报告。
+        # 放在知识库与 checkpoint 落库之后调用（session.flush 让本事务内新增的条目可见）。
+        session.flush()
+        _freeze_report(session, goal, exp, exps, result=status)
     if not in_group and v is not None and fits(goal, v, tm) and goal.state != "已终止":
         goal.state = "达标收尾"
     if not in_group and settings is not None:
@@ -3054,6 +3066,96 @@ def _knowledge_entry(db: Session | None, exp: Experiment):
         return None
 
 
+# ---------------------------------------------------------------- 报告完成时刻固化（快照语义）
+
+# report_frozen 版本号：结构变化时递增，读取端兼容旧结构（只取认识的键）
+REPORT_FROZEN_VERSION = 1
+
+
+def _freeze_report(session: Session, goal: Goal, exp: Experiment, exps: list[Experiment], *, result: str) -> None:
+    """实验收口时把报告依赖的易变数据固化到 exp.report_frozen（JSON 列）。
+
+    固化内容都是「实验完成时刻的事实」：知识库条目文本、checkpoint 清单与保护状态、
+    截至本实验的历史实验结果统计。此后知识库被编辑、checkpoint 被清理 / 改保护、后续新实验
+    刷新，都不再影响本实验报告。任何一步固化失败都不阻断收口（报告读取端会回退当前数据并标注）。
+    """
+    frozen: dict = {"version": REPORT_FROZEN_VERSION}
+    try:
+        entry = _knowledge_entry(session, exp)
+        if entry is not None:
+            frozen["knowledge"] = {
+                "code": entry.code, "kind": entry.kind, "content": entry.content,
+                "credibility": entry.credibility,
+                "written_at": local_str(entry.created_at) if entry.created_at else None,
+            }
+        else:
+            # 显式记录无条目，与旧实验的“无固化”区分开（无固化时回退当前知识库并标注）
+            frozen["knowledge"] = None
+    except Exception:  # noqa: BLE001
+        log.warning("freeze knowledge snapshot failed exp=%s", exp.id, exc_info=True)
+    try:
+        cps = list(session.scalars(select(Checkpoint).where(Checkpoint.experiment_id == exp.id)).all())
+        frozen["checkpoints"] = [
+            {
+                "path": c.path, "size_mb": c.size_mb, "protected": bool(c.protected),
+                "keep_until": (getattr(c, "keep_until", None) or None),
+            }
+            for c in cps
+        ]
+    except Exception:  # noqa: BLE001
+        log.warning("freeze checkpoint snapshot failed exp=%s", exp.id, exc_info=True)
+    try:
+        prior = [e for e in exps if e.serial < exp.serial and e.state != "running"]
+        prior.sort(key=lambda e: e.serial, reverse=True)
+        frozen["recent_results"] = [
+            {"serial": e.serial, "result": e.result, "state": e.state} for e in prior[:8]
+        ]
+    except Exception:  # noqa: BLE001
+        log.warning("freeze recent experiments snapshot failed exp=%s", exp.id, exc_info=True)
+    try:
+        # 收口时刻已知的后续实验（父本或引用本实验的已完成实验）；之后新增的不改变旧报告
+        downstream = [
+            {"serial": e.serial, "state": e.state} for e in exps
+            if e.serial != exp.serial and e.state != "running"
+            and (e.parent == exp.serial or exp.serial in (e.refs_list or []))
+        ]
+        frozen["downstream"] = downstream
+    except Exception:  # noqa: BLE001
+        log.warning("freeze downstream snapshot failed exp=%s", exp.id, exc_info=True)
+    try:
+        exp.report_frozen = frozen
+    except Exception:  # noqa: BLE001
+        log.warning("persist report_frozen failed exp=%s", exp.id, exc_info=True)
+
+
+def _benchmark_at_finish(exp: Experiment, exps: list[Experiment]) -> bool:
+    """终态报告的「当前最佳方案」标签：以完成时刻为准。
+    快照语义下它不随后续新实验刷新最佳而消失；
+    无固化的旧实验保留旧口径（实时判定是否仍是最新最佳）。
+    """
+    if _frozen_report_data(exp) is not None:
+        # 完成时刻该实验刷新最佳，当时它就是最新最佳。
+        return True
+    return _latest_best_serial(exps, exp) == exp.serial
+
+
+def _frozen_report_data(exp: Experiment) -> dict | None:
+    """读取收口时固化的报告数据；无固化（旧实验 / 收口异常）返回 None（调用方回退当前数据）。"""
+    raw = getattr(exp, "report_frozen", None)
+    return raw if isinstance(raw, dict) else None
+
+
+def _frozen_checkpoint_info(exp: Experiment) -> dict | None:
+    """用收口时刻固化的 checkpoint 清单渲染「产物与评估」行；无固化返回 None（调用方回退当前表）。"""
+    frozen = _frozen_report_data(exp)
+    if not isinstance(frozen, dict) or "checkpoints" not in frozen:
+        return None
+    records = frozen.get("checkpoints")
+    if not isinstance(records, list):
+        return None
+    return insight.checkpoint_rows_out(records)
+
+
 def _real_lesson_text(goal: Goal, exp: Experiment) -> str:
     """无真实 KnowledgeEntry 时，仅按本次实际 result / metrics / prev / note 生成陈述。"""
     if exp.metrics is not None and has_baseline(exp.metrics):
@@ -3092,10 +3194,7 @@ def _build_real_report(goal: Goal, exp: Experiment, exps: list[Experiment], db: 
     prior = [e for e in exps if e.serial < exp.serial and e.state != "running"]
     prior.sort(key=lambda e: e.serial, reverse=True)
     recent = prior[:8]
-    cnt: dict[str, int] = {}
-    for h in recent:
-        key = h.result or h.state
-        cnt[key] = cnt.get(key, 0) + 1
+    # 非运行中且已固化时，最近 8 次完成结果取 report_frozen["recent_results"]（见下方），此处不再用实时值
     stag = 0
     for h in prior:
         if h.result == "刷新最佳":
@@ -3117,6 +3216,11 @@ def _build_real_report(goal: Goal, exp: Experiment, exps: list[Experiment], db: 
     warm_flag = bool(exp.warm)
     changes = experiment_trace.actual_changes(db, exp)
 
+    # 快照语义：非运行中的实验优先使用收口时刻固化 / 本实验自身的固定字段；
+    # 旧实验无固化（report_frozen 为空）时回退按当前数据重建，并要求在报告中标注重建。
+    frozen = None if live else _frozen_report_data(exp)
+    report_rebuilt = frozen is None
+
     base_vals = list(project.base_metrics or [])
     if parent and has_baseline(parent.metrics):
         source_text = f"直接继承的来源是 {parent_label}（{fmt_metrics(goal, parent.metrics)}）"
@@ -3127,17 +3231,33 @@ def _build_real_report(goal: Goal, exp: Experiment, exps: list[Experiment], db: 
         )
     else:
         source_text = f"未设置父本（parent=0），当前对照值为项目登记基线（{fmt_metrics(goal, base_vals)}）"
-    if not prior:
+    if frozen is not None and isinstance(frozen.get("recent_results"), list):
+        # 完成时刻固化的「最近 8 次完成结果」：后续新实验不改变旧报告
+        recent_results = [
+            {"serial": r.get("serial"), "result": r.get("result"), "state": r.get("state")}
+            for r in frozen["recent_results"] if isinstance(r, dict)
+        ]
+        rebuilt_hint = "（按实验完成时刻的记录重建）"
+    else:
+        recent_results = [
+            {"serial": e.serial, "result": e.result, "state": e.state} for e in recent
+        ]
+        rebuilt_hint = "（按当前数据重建）" if report_rebuilt else ""
+    if not recent_results:
         stag_text = "此前尚无已完成的历史实验"
     elif stag == 0:
         stag_text = "最近一次已完成实验已刷新最佳"
     else:
         stag_text = f"在此前最近的 {stag} 次实验未再刷新最佳"
     dist_keys = ["刷新最佳", "持平", "未超越", "失败", "中断"]
+    cnt = {}
+    for h in recent_results:
+        key = h["result"] or h["state"]
+        cnt[key] = cnt.get(key, 0) + 1
     dist_parts = [f"{k} {cnt[k]}" for k in dist_keys if cnt.get(k)]
     dist_parts += [f"{k} {v}" for k, v in cnt.items() if k not in dist_keys and v]
     dist_text = "、".join(dist_parts) if dist_parts else "无已完成实验"
-    recent_text = f"最近 {len(recent)} 次完成结果为：{dist_text}。" if recent else "最近没有已完成的历史实验。"
+    recent_text = f"最近 {len(recent_results)} 次完成结果为：{dist_text}。{rebuilt_hint}" if recent_results else "最近没有已完成的历史实验。"
     env_text = (
         f"本次实验记录绑定的远端训练环境为 {env_label}"
         if env is not None
@@ -3413,7 +3533,14 @@ def _build_real_report(goal: Goal, exp: Experiment, exps: list[Experiment], db: 
         obs_text, _ = _comparison_observation(goal, exp, parent_vals)
         result_blocks.append({"type": "p", "text": "观察与讨论：" + obs_text + "以上为远端真实训练结果。"})
         result_blocks.append({"type": "log", "title": log_title, "lines": log_lines, "collapsible": True})
-    checkpoint = insight.checkpoint_info(db, exp)
+    # 快照语义：非运行中实验优先用收口时刻固化的 checkpoint 清单；无固化时按当前 checkpoint 表重建并标注
+    checkpoint = None if live else _frozen_checkpoint_info(exp)
+    if checkpoint is None:
+        checkpoint = insight.checkpoint_info(db, exp)
+        if not live and report_rebuilt:
+            checkpoint["rows"] = list(checkpoint["rows"]) + [
+                ["重建说明", "本实验完成时未固化 checkpoint 快照，以下按当前数据重建（可能受后续清理或保护状态变化影响）"],
+            ]
     artifact_rows = [
         ["评估测试集", test_desc],
         ["结果指标", fmt_metrics(goal, exp.metrics) if exp.metrics else ("实验运行中" if live else "未产生有效指标")],
@@ -3457,23 +3584,56 @@ def _build_real_report(goal: Goal, exp: Experiment, exps: list[Experiment], db: 
             verdict = "实验被用户终止，结果不完整，未计入最佳。"
         else:
             verdict = f"本次结果（{fmt_metrics(goal, exp.metrics)}）未超过当时最佳方案（{fmt_metrics(goal, exp.prev or parent_vals)}），未更新最佳。"
-        entry = _knowledge_entry(db, exp)
         derived_kind = "正向经验" if exp.result == "刷新最佳" else ("工程 / 资源经验" if exp.result in ("失败", "中断") else "负向 / 边界经验")
-        know = insight.knowledge_info(db, exp, goal)
-        know_polluted = bool(know.get("polluted_text"))
-        if entry is not None:
-            lesson_type = entry.kind or derived_kind
-            lesson_txt = (str(exp.note or "").strip() or _real_lesson_text(goal, exp)) if know_polluted else (know.get("content") or entry.content or "")
-            k_code = entry.code or f"K-{goal.id:02d}-{exp.serial}"
-            credibility = entry.credibility or "—（未记录）"
-            written_at = _fmt_remote_time(entry.created_at) if entry.created_at else "—（未记录）"
-        else:
+        # 快照语义：优先用收口时刻固化的知识库条目快照；无固化（旧实验）时按当前数据重建并标注。
+        frozen_has_kb = isinstance(frozen, dict) and "knowledge" in frozen
+        frozen_kb = frozen.get("knowledge") if isinstance(frozen, dict) else None
+        know = None
+        if isinstance(frozen_kb, dict):
+            kb_code = frozen_kb.get("code") or f"K-{goal.id:02d}-{exp.serial}"
+            kb_kind = frozen_kb.get("kind") or derived_kind
+            kb_content = str(frozen_kb.get("content") or "")
+            kb_polluted = insight.is_polluted_lesson(kb_content)
+            entry = {"code": kb_code, "kind": kb_kind, "credibility": frozen_kb.get("credibility") or "—（未记录）", "content": kb_content}
+            lesson_type = kb_kind
+            lesson_txt = (str(exp.note or "").strip() or _real_lesson_text(goal, exp)) if kb_polluted else kb_content
+            k_code = kb_code
+            credibility = frozen_kb.get("credibility") or "—（未记录）"
+            written_at = frozen_kb.get("written_at") or "—（未记录）"
+            know_polluted = kb_polluted
+        elif frozen_has_kb and frozen_kb is None:
+            # 已固化且明确无知识库条目：不回退当前数据，按当时未记录处理
+            entry = None
+            know = {"content": "", "credibility": "—（未记录：无知识库条目）", "written_at": "—（未记录）", "polluted_text": ""}
+            know_polluted = False
             lesson_type = derived_kind
             lesson_txt = _real_lesson_text(goal, exp)
             k_code = f"K-{goal.id:02d}-{exp.serial}"
-            credibility = know.get("credibility") or "—（未记录：无知识库条目）"
-            written_at = know.get("written_at") or "—（未记录）"
-        down = [e for e in exps if e.serial != exp.serial and (e.parent == exp.serial or exp.serial in (exp.refs_list or []))]
+            credibility = "—（未记录：无知识库条目）"
+            written_at = "—（未记录）"
+        else:
+            entry = _knowledge_entry(db, exp)
+            know = insight.knowledge_info(db, exp, goal)
+            know_polluted = bool(know.get("polluted_text"))
+            if entry is not None:
+                lesson_type = entry.kind or derived_kind
+                lesson_txt = (str(exp.note or "").strip() or _real_lesson_text(goal, exp)) if know_polluted else (know.get("content") or entry.content or "")
+                k_code = entry.code or f"K-{goal.id:02d}-{exp.serial}"
+                credibility = entry.credibility or "—（未记录）"
+                written_at = _fmt_remote_time(entry.created_at) if entry.created_at else "—（未记录）"
+            else:
+                lesson_type = derived_kind
+                lesson_txt = _real_lesson_text(goal, exp)
+                k_code = f"K-{goal.id:02d}-{exp.serial}"
+                credibility = know.get("credibility") or "—（未记录：无知识库条目）"
+                written_at = know.get("written_at") or "—（未记录）"
+            if report_rebuilt:
+                written_at = written_at + "（按当前数据重建）"
+        # 快照语义：收口时固化的后续实验引用列表优先；无固化（旧实验）按当前 refs/parent 重建
+        if frozen is not None and isinstance(frozen.get("downstream"), list):
+            down = [e for e in exps if e.serial in {d.get("serial") for d in frozen["downstream"] if isinstance(d, dict)}]
+        else:
+            down = [e for e in exps if e.serial != exp.serial and (e.parent == exp.serial or exp.serial in (exp.refs_list or []))]
         down.sort(key=lambda e: e.serial)
         agent_next = str((response or {}).get("next_step") or "").strip()
         decision = insight.decision_and_next(
@@ -3588,7 +3748,7 @@ def _build_real_report(goal: Goal, exp: Experiment, exps: list[Experiment], db: 
         "test_metrics": exp.test_metrics,
         "header": {
             "id": exp.id, "serial": exp.serial, "title": f"EXP-{exp.serial} · {direction_label} · 实验报告",
-            "status": exp.result or exp.state, "unstarted": is_unstarted(exp), "live": live, "benchmark": "当前最佳方案" if exp.result == "刷新最佳" and _latest_best_serial(exps, exp) == exp.serial else None,
+            "status": exp.result or exp.state, "unstarted": is_unstarted(exp), "live": live, "benchmark": "当前最佳方案" if exp.result == "刷新最佳" and (_latest_best_serial(exps, exp) == exp.serial if live else _benchmark_at_finish(exp, exps)) else None,
             "time": _fmt_remote_time(exp.remote_started_at), "duration": duration, "parent_label": parent_label,
             "agent_slot": sl, "metrics": exp.metrics, "prev": parent_vals,
             "task_type": goal_task_type(goal), "metric_defs": _report_metric_defs(goal),
@@ -3646,10 +3806,21 @@ def build_report(goal: Goal, exp: Experiment, exps: list[Experiment], db: Sessio
     stage = experiment_stage(exp)
     prior = [e for e in exps if e.serial < exp.serial and e.state != "running"]
     prior.sort(key=lambda e: e.serial, reverse=True)
-    recent = prior[:8]
+    # 快照语义：非运行中且已固化时，最近 8 次完成结果取收口时刻的 report_frozen["recent_results"]
+    frozen = None if live else _frozen_report_data(exp)
+    report_rebuilt = frozen is None
+    if frozen is not None and isinstance(frozen.get("recent_results"), list):
+        recent_results = [
+            {"serial": r.get("serial"), "result": r.get("result"), "state": r.get("state")}
+            for r in frozen["recent_results"] if isinstance(r, dict)
+        ]
+    else:
+        recent_results = [
+            {"serial": e.serial, "result": e.result, "state": e.state} for e in prior[:8]
+        ]
     cnt: dict[str, int] = {}
-    for h in recent:
-        key = h.result or h.state
+    for h in recent_results:
+        key = h["result"] or h["state"]
         cnt[key] = cnt.get(key, 0) + 1
     stag = 0
     for h in prior:
@@ -3660,7 +3831,7 @@ def build_report(goal: Goal, exp: Experiment, exps: list[Experiment], db: Sessio
     bg = (
         f"本次实验由协调者对「{goal.name}」的当前进展复盘后发起，直接继承的来源是 {parent_label}（{fmt_metrics(goal, parent_vals)}）。"
         f"相对项目目标（{desc(goal)}），{gap_text(goal, parent_vals)}。在此前最近的 {stag or '若干'} 次实验未再刷新最佳，"
-        f"最近 {len(recent)} 次完成结果为：刷新最佳 {cnt.get('刷新最佳', 0)}、未超越 {cnt.get('未超越', 0)}、"
+        f"最近 {len(recent_results)} 次完成结果为：刷新最佳 {cnt.get('刷新最佳', 0)}、未超越 {cnt.get('未超越', 0)}、"
         f"失败 {cnt.get('失败', 0) + cnt.get('中断', 0)}。因此本轮选择「{IDEAS[a][exp.kind]}」方向做一次受控实验，"
         "仅改动与该方向直接相关的配置，其余变量保持不变。"
     )
@@ -3828,7 +3999,14 @@ def build_report(goal: Goal, exp: Experiment, exps: list[Experiment], db: Sessio
     sections.append({"key": "result", "title": "六、执行过程与实际效果", "author": "executor", "blocks": result_blocks})
     result_sim = next((sec for sec in sections if sec.get("key") == "result"), None)
     if result_sim is not None:
-        sim_checkpoint = insight.checkpoint_info(db, exp)
+        # 快照语义：非运行中实验优先用收口时刻固化的 checkpoint 清单；无固化时按当前表重建并标注
+        sim_checkpoint = None if live else _frozen_checkpoint_info(exp)
+        if sim_checkpoint is None:
+            sim_checkpoint = insight.checkpoint_info(db, exp)
+            if not live and report_rebuilt:
+                sim_checkpoint["rows"] = list(sim_checkpoint["rows"]) + [
+                    ["重建说明", "本实验完成时未固化 checkpoint 快照，以下按当前数据重建（可能受后续清理或保护状态变化影响）"],
+                ]
         sim_tests = "、".join(
             f"{test_parts(t)[0] or '未命名'}（{test_kind_label(test_kind(t))}）"
             for t in (exp.tests or goal.tests or [])
@@ -3863,7 +4041,11 @@ def build_report(goal: Goal, exp: Experiment, exps: list[Experiment], db: Sessio
         lesson_type = "正向经验" if exp.result == "刷新最佳" else ("工程 / 资源经验" if exp.result in ("失败", "中断") else "负向 / 边界经验")
         lesson = DIRS[a][exp.kind]["lesson"]
         lesson_txt = lesson["win"] if exp.result == "刷新最佳" else (lesson["fail"] if exp.result in ("失败", "中断") else lesson["lose"])
-        down = [e for e in exps if e.serial != exp.serial and (e.parent == exp.serial or exp.serial in (e.refs_list or []))]
+        # 快照语义：收口时固化的后续实验引用列表优先；无固化（旧实验）按当前 refs/parent 重建
+        if frozen is not None and isinstance(frozen.get("downstream"), list):
+            down = [e for e in exps if e.serial in {d.get("serial") for d in frozen["downstream"] if isinstance(d, dict)}]
+        else:
+            down = [e for e in exps if e.serial != exp.serial and (e.parent == exp.serial or exp.serial in (exp.refs_list or []))]
         down.sort(key=lambda e: e.serial)
         if exp.result == "刷新最佳":
             action = f"已将当前最佳基线上移到 EXP-{exp.serial}；后续派发的实验默认以其代码与配置为父本。"
@@ -3880,7 +4062,16 @@ def build_report(goal: Goal, exp: Experiment, exps: list[Experiment], db: Sessio
             {"type": "downstream", "items": [{"exp_id": e.id, "serial": e.serial, "kind": direction_name(goal, e, db), "live": e.state == "running"} for e in down[:8]], "total": len(down)},
         ]
     sections.append({"key": "summary", "title": "七、复核结论与经验沉淀", "author": "verifier" if not live else None, "blocks": summary_blocks})
-    sim_down = [e for e in exps if e.serial != exp.serial and (e.parent == exp.serial or exp.serial in (exp.refs_list or []))]
+    # 快照语义：决策段的后续实验列表也取收口时固化快照（旧实验回退当前 refs/parent）
+    _down_serials = None
+    if not live and frozen is not None and isinstance(frozen.get("downstream"), list):
+        _down_serials = {d.get("serial") for d in frozen["downstream"] if isinstance(d, dict)}
+    sim_down = [
+        e for e in exps
+        if (_down_serials is not None and e.serial in _down_serials)
+        or (_down_serials is None and e.serial != exp.serial and e.state != "running"
+            and (e.parent == exp.serial or exp.serial in (exp.refs_list or [])))
+    ]
     sim_decision = insight.decision_and_next(
         exp=exp, live=live, result=exp.result or exp.state or "", downstream=sim_down,
         agent_next_step="",
@@ -3928,7 +4119,7 @@ def build_report(goal: Goal, exp: Experiment, exps: list[Experiment], db: Sessio
         "test_metrics": exp.test_metrics,
         "header": {
             "id": exp.id, "serial": exp.serial, "title": f"EXP-{exp.serial} · {IDEAS[a][exp.kind]} · 实验报告",
-            "status": exp.result or exp.state, "unstarted": is_unstarted(exp), "live": live, "benchmark": "当前最佳方案" if exp.result == "刷新最佳" and _latest_best_serial(exps, exp) == exp.serial else None,
+            "status": exp.result or exp.state, "unstarted": is_unstarted(exp), "live": live, "benchmark": "当前最佳方案" if exp.result == "刷新最佳" and (_latest_best_serial(exps, exp) == exp.serial if live else _benchmark_at_finish(exp, exps)) else None,
             "time": clock_t(exp.serial), "duration": dur_text(exp.serial), "parent_label": parent_label,
             "agent_slot": sl, "metrics": exp.metrics, "prev": parent_vals,
             "task_type": goal_task_type(goal), "metric_defs": _report_metric_defs(goal),
