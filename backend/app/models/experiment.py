@@ -84,6 +84,9 @@ class Experiment(Base):
     hypothesis_id = Column(Integer, ForeignKey("hypotheses.id"), nullable=True, index=True)
     # {"hypothesis_id", "code", "statement", "predicted": {...}|null}：派发时的假设快照，后续修订假设不影响已派发实验
     hypothesis_snapshot = Column(JSON, nullable=True)
+    # 报告完成时刻固化：仅收口时写入的易变字段（知识库条目内容 / checkpoint 清单 / 历史实验统计等），
+    # 旧实验为空时报告按当前数据重建并在报告中标注，不回退崩溃
+    report_frozen = Column(JSON, nullable=True)
     created_at = Column(DateTime, default=utcnow)
     finished_at = Column(DateTime, nullable=True)
     goal = relationship("Goal", back_populates="experiments")

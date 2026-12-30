@@ -124,31 +124,20 @@ def checkpoint_info(db, exp) -> dict:
     rows = []
     if db is not None and exp.id:
         try:
-            from sqlalchemy import select            from app.models import Checkpoint
+            from sqlalchemy import select
+            from app.models import Checkpoint
 
             rows = list(db.scalars(select(Checkpoint).where(Checkpoint.experiment_id == exp.id)).all())
         except Exception:  # noqa: BLE001 查询失败按未记录处理
             rows = []
-    if not rows:
-        return {
-            "recorded": False, "count": 0, "protected": 0, "paths": [],
-            "rows": [
-                ["Checkpoint / 模型产物", "—（未记录：本次未生成或未登记 best.pt）"],
-                ["Checkpoint 评估", "—（未记录：无 checkpoint 评估结果）"],
-            ],
+    records = [
+        {
+            "path": c.path, "size_mb": c.size_mb, "protected": bool(getattr(c, "protected", False)),
+            "keep_until": _text(getattr(c, "keep_until", "")) or "",
         }
-    paths = [_text(c.path) for c in rows if _text(c.path)]
-    sizes = [f"{float(c.size_mb):.1f} MB" if c.size_mb is not None else "—" for c in rows]
-    protected = sum(1 for c in rows if getattr(c, "protected", False))
-    keep_label = _text(getattr(rows[0], "keep_until", "")) or ""
-    rows_out = [
-        ["采用的 checkpoint", "；".join(paths) or "—（未记录）"],
-        ["checkpoint 大小 / 保护", ("；".join(sizes) or "—") + " · " + ("已保护" if protected else "未保护")
-         + (f" · 保留期 {keep_label}" if keep_label else "")],
-        ["评估测试集", "实验登记的测试集；checkpoint 评估结果见按测试集指标表（未采集时为「—」）"],
-        ["checkpoint 选择依据", "优先采用训练脚本保存的 best.pt；平台按远端 best.pt 实际存在登记"],
+        for c in rows
     ]
-    return {"recorded": True, "count": len(rows), "protected": protected, "paths": paths, "rows": rows_out}
+    return checkpoint_rows_out(records)
 
 
 def design_and_credibility(
@@ -332,3 +321,32 @@ def quick_summary(
             ["下一步建议", next_step or "—（未记录）"],
         ],
     }
+
+def checkpoint_rows_out(records: list[dict]) -> dict:
+    """把 checkpoint 清单（dict: path/size_mb/protected/keep_until）渲染成报告「产物与评估」行。
+
+    同时被实时读取（checkpoint_info，来自 Checkpoint 表）与完成时刻固化快照（exp.report_frozen["checkpoints"]）
+    共用，保证两条路径输出口径一致。"""
+    if not records:
+        return {
+            "recorded": False, "count": 0, "protected": 0, "paths": [],
+            "rows": [
+                ["Checkpoint / 模型产物", "—（未记录：本次未生成或未登记 best.pt）"],
+                ["Checkpoint 评估", "—（未记录：无 checkpoint 评估结果）"],
+            ],
+        }
+    paths = [_text(c.get("path")) for c in records if _text(c.get("path"))]
+    sizes = [
+        f"{float(c['size_mb']):.1f} MB" if c.get("size_mb") is not None else "—"
+        for c in records
+    ]
+    protected = sum(1 for c in records if c.get("protected"))
+    keep_label = _text(records[0].get("keep_until")) or ""
+    rows_out = [
+        ["采用的 checkpoint", "；".join(paths) or "—（未记录）"],
+        ["checkpoint 大小 / 保护", ("；".join(sizes) or "—") + " · " + ("已保护" if protected else "未保护")
+         + (f" · 保留期 {keep_label}" if keep_label else "")],
+        ["评估测试集", "实验登记的测试集；checkpoint 评估结果见按测试集指标表（未采集时为「—」）"],
+        ["checkpoint 选择依据", "优先采用训练脚本保存的 best.pt；平台按远端 best.pt 实际存在登记"],
+    ]
+    return {"recorded": True, "count": len(records), "protected": protected, "paths": paths, "rows": rows_out}
