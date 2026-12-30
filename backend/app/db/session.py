@@ -91,6 +91,21 @@ def init_schema(engine):
     _migrate_prompt_template_roles(engine)
     _backfill_plan_versions(engine)
     _repair_polluted_knowledge_entries(engine)
+    _enable_continue_optimizing_for_legacy_goals(engine)
+
+
+def _enable_continue_optimizing_for_legacy_goals(engine) -> None:
+    """历史目标默认开启「目标持续优化」：continue_optimizing 为 NULL 的目标（该功能上线前创建，
+    或未显式设置过的旧数据）统一置为 TRUE；用户显式关闭（FALSE）的目标保持关闭。"""
+    from sqlalchemy import inspect, text
+
+    try:
+        if "goals" not in set(inspect(engine).get_table_names()):
+            return
+        with engine.begin() as conn:
+            conn.execute(text("UPDATE goals SET continue_optimizing = TRUE WHERE continue_optimizing IS NULL"))
+    except Exception:  # noqa: BLE001  旧库/无表时忽略，启动不应失败
+        log.warning("enable continue_optimizing for legacy goals failed", exc_info=True)
 
 
 def _backfill_plan_versions(engine) -> None:
