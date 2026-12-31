@@ -158,24 +158,29 @@ describe('ResearchView 子 Agent 并发上限配置', () => {
     expect(wrapper.find('[data-testid="goal-subagent-limit-panel"]').exists()).toBe(false)
   })
 
-  it('字段缺省时显示默认生效值 3；后端返回后同步展示生效值与运行中数量', async () => {
+  it('字段缺省时显示默认生效值 3；后端返回后同步展示生效值与运行中数量；页面只展示不直接放输入框', async () => {
     const wrapper = await mountView()
     await flushPromises()
     const panel = wrapper.find('[data-testid="goal-subagent-limit-panel"]')
     expect(panel.exists()).toBe(true)
     expect(panel.text()).toContain('子 Agent 并发上限')
     expect(panel.text()).toContain('1–10')
-    const input = panel.find('[data-testid="goal-subagent-limit-input"]')
-    expect((input.element as HTMLInputElement).value).toBe('3')
+    expect(panel.find('input').exists()).toBe(false)
+    expect(panel.find('[data-testid="goal-subagent-limit-edit"]').exists()).toBe(true)
     expect(wrapper.find('[data-testid="goal-subagent-limit-effective"]').text()).toBe('3')
     wrapper.unmount()
 
     currentGoal = goalDetail({ subagent_max_parallel: 6, subagent_running: 2 })
     const wrapper2 = await mountView()
     await flushPromises()
-    expect((wrapper2.find('[data-testid="goal-subagent-limit-input"]').element as HTMLInputElement).value).toBe('6')
     expect(wrapper2.find('[data-testid="goal-subagent-limit-effective"]').text()).toBe('6')
     expect(wrapper2.find('[data-testid="goal-subagent-limit-panel"]').text()).toContain('运行中 2 个')
+    // 打开编辑弹窗时回填当前生效值
+    await wrapper2.find('[data-testid="goal-subagent-limit-edit"]').trigger('click')
+    await flushPromises()
+    const dialog2 = wrapper2.find('[data-testid="goal-subagent-limit-dialog"]')
+    expect(dialog2.exists()).toBe(true)
+    expect((dialog2.find('[data-testid="goal-subagent-limit-input"]').element as HTMLInputElement).value).toBe('6')
   })
 
   it('目标轮询刷新时同步显示后端返回的 subagent_max_parallel', async () => {
@@ -188,56 +193,65 @@ describe('ResearchView 子 Agent 并发上限配置', () => {
     await vi.advanceTimersByTimeAsync(2200)
     await flushPromises()
     expect(wrapper.find('[data-testid="goal-subagent-limit-effective"]').text()).toBe('7')
-    expect((wrapper.find('[data-testid="goal-subagent-limit-input"]').element as HTMLInputElement).value).toBe('7')
   })
 
   it('越界或非整数输入在发送前提示，不调用保存接口', async () => {
     const wrapper = await mountView()
     await flushPromises()
-    const input = wrapper.find('[data-testid="goal-subagent-limit-input"]')
-    const save = wrapper.find('[data-testid="goal-subagent-limit-save"]')
+    await wrapper.find('[data-testid="goal-subagent-limit-edit"]').trigger('click')
+    await flushPromises()
+    const dialog = wrapper.find('[data-testid="goal-subagent-limit-dialog"]')
+    const input = dialog.find('[data-testid="goal-subagent-limit-input"]')
+    const save = dialog.find('[data-testid="goal-subagent-limit-save"]')
 
     for (const bad of ['0', '11', '2.5', '-1', 'abc', '']) {
       await input.setValue(bad)
       await save.trigger('click')
       await flushPromises()
-      const err = wrapper.find('[data-testid="goal-subagent-limit-error"]')
+      const err = dialog.find('[data-testid="goal-subagent-limit-error"]')
       expect(err.exists()).toBe(true)
       expect(err.text()).toContain('1–10')
     }
     expect(api.put).not.toHaveBeenCalled()
+    // 校验失败弹窗保持打开
+    expect(wrapper.find('[data-testid="goal-subagent-limit-dialog"]').exists()).toBe(true)
   })
 
-  it('保存调用 PUT subagent-settings，成功提示并更新生效值', async () => {
+  it('弹窗内保存调用 PUT subagent-settings，成功提示、关闭弹窗并更新生效值', async () => {
     vi.mocked(api.put).mockResolvedValue({ max_parallel: 5 } as any)
     const wrapper = await mountView()
     await flushPromises()
 
-    await wrapper.find('[data-testid="goal-subagent-limit-input"]').setValue('5')
-    await wrapper.find('[data-testid="goal-subagent-limit-save"]').trigger('click')
+    await wrapper.find('[data-testid="goal-subagent-limit-edit"]').trigger('click')
+    await flushPromises()
+    const dialog = wrapper.find('[data-testid="goal-subagent-limit-dialog"]')
+    await dialog.find('[data-testid="goal-subagent-limit-input"]').setValue('5')
+    await dialog.find('[data-testid="goal-subagent-limit-save"]').trigger('click')
     await flushPromises()
 
     expect(api.put).toHaveBeenCalledWith('/goals/4/subagent-settings', { max_parallel: 5 })
     expect(wrapper.find('[data-testid="goal-subagent-limit-effective"]').text()).toBe('5')
-    expect((wrapper.find('[data-testid="goal-subagent-limit-input"]').element as HTMLInputElement).value).toBe('5')
-    expect(wrapper.find('[data-testid="goal-subagent-limit-error"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="goal-subagent-limit-dialog"]').exists()).toBe(false)
     expect(ElMessage.success).toHaveBeenCalledWith('子 Agent 并发上限已保存')
   })
 
-  it('保存失败展示后端错误信息，生效值保持不变', async () => {
+  it('保存失败展示后端错误信息，弹窗不关闭且生效值保持不变', async () => {
     vi.mocked(api.put).mockRejectedValue(new Error('只有目标所有者可以修改'))
     const wrapper = await mountView()
     await flushPromises()
 
-    await wrapper.find('[data-testid="goal-subagent-limit-input"]').setValue('8')
-    await wrapper.find('[data-testid="goal-subagent-limit-save"]').trigger('click')
+    await wrapper.find('[data-testid="goal-subagent-limit-edit"]').trigger('click')
+    await flushPromises()
+    const dialog = wrapper.find('[data-testid="goal-subagent-limit-dialog"]')
+    await dialog.find('[data-testid="goal-subagent-limit-input"]').setValue('8')
+    await dialog.find('[data-testid="goal-subagent-limit-save"]').trigger('click')
     await flushPromises()
 
-    const err = wrapper.find('[data-testid="goal-subagent-limit-error"]')
+    const err = dialog.find('[data-testid="goal-subagent-limit-error"]')
     expect(err.exists()).toBe(true)
     expect(err.text()).toContain('只有目标所有者可以修改')
     expect(wrapper.find('[data-testid="goal-subagent-limit-effective"]').text()).toBe('3')
-    expect((wrapper.find('[data-testid="goal-subagent-limit-input"]').element as HTMLInputElement).value).toBe('8')
+    expect(wrapper.find('[data-testid="goal-subagent-limit-dialog"]').exists()).toBe(true)
   })
 
   it('保存中禁用输入与按钮，完成后恢复', async () => {
@@ -246,8 +260,11 @@ describe('ResearchView 子 Agent 并发上限配置', () => {
     const wrapper = await mountView()
     await flushPromises()
 
-    const input = wrapper.find('[data-testid="goal-subagent-limit-input"]')
-    const save = wrapper.find('[data-testid="goal-subagent-limit-save"]')
+    await wrapper.find('[data-testid="goal-subagent-limit-edit"]').trigger('click')
+    await flushPromises()
+    const dialog = wrapper.find('[data-testid="goal-subagent-limit-dialog"]')
+    const input = dialog.find('[data-testid="goal-subagent-limit-input"]')
+    const save = dialog.find('[data-testid="goal-subagent-limit-save"]')
     await input.setValue('4')
     await save.trigger('click')
     expect(api.put).toHaveBeenCalledWith('/goals/4/subagent-settings', { max_parallel: 4 })
@@ -257,10 +274,8 @@ describe('ResearchView 子 Agent 并发上限配置', () => {
 
     putD.resolve({ max_parallel: 4 })
     await flushPromises()
-    expect(save.attributes('disabled')).toBeUndefined()
-    expect(save.text()).toBe('保存')
-    expect(input.attributes('disabled')).toBeUndefined()
     expect(wrapper.find('[data-testid="goal-subagent-limit-effective"]').text()).toBe('4')
+    expect(wrapper.find('[data-testid="goal-subagent-limit-dialog"]').exists()).toBe(false)
   })
 })
 

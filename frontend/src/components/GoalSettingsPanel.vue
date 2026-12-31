@@ -51,38 +51,13 @@
           协调者通过提问工具提问后，超过设定时间无人回答，平台会告知协调者「提问超时」并让它按自己的思路自助继续，避免阻塞实验；设为 0 表示关闭（一直等待人工回答）。当前生效：<b data-testid="goal-ask-timeout-effective">{{ askTimeoutText }}</b>
         </div>
       </div>
-      <div class="row" style="gap: 8px; align-items: center">
-        <input
-          v-model="askTimeoutInput"
-          type="number"
-          min="0"
-          max="1440"
-          step="1"
-          inputmode="numeric"
-          style="width: 96px"
-          data-testid="goal-ask-timeout-input"
-          :disabled="askTimeoutSaving"
-          @change="loadAskTimeoutPreview"
-          @keyup.enter="saveAskTimeout"
-        />
-        <small class="muted">分钟</small>
-        <button
-          type="button"
-          class="small primary"
-          data-testid="goal-ask-timeout-save"
-          :disabled="askTimeoutSaving"
-          @click="saveAskTimeout"
-        >{{ askTimeoutSaving ? '保存中…' : '保存' }}</button>
-      </div>
+      <button
+        type="button"
+        class="small"
+        data-testid="goal-ask-timeout-edit"
+        @click="openAskTimeoutDialog"
+      >编辑</button>
     </div>
-    <p v-if="askTimeoutError" class="failure-box" role="alert" data-testid="goal-ask-timeout-error" style="margin-top: 8px">{{ askTimeoutError }}</p>
-    <details class="ask-timeout-preview" data-testid="goal-ask-timeout-preview" style="margin-top: 8px">
-      <summary>超时后发给 Agent 的 Prompt 预览</summary>
-      <small class="muted">示例问题「是否继续派发第 10 个实验？」，实际会替换为协调者当时提出的问题与已等待分钟数。</small>
-      <p v-if="askTimeoutPreviewLoading && !askTimeoutPreviewText" class="muted">加载预览中…</p>
-      <pre v-else-if="askTimeoutPreviewEnabled" data-testid="goal-ask-timeout-preview-text">{{ askTimeoutPreviewText }}</pre>
-      <p v-else class="muted" data-testid="goal-ask-timeout-preview-disabled">已关闭（0 分钟）：超时后不会发送任何消息，协调者会一直等待人工回答。</p>
-    </details>
   </section>
 
   <section v-if="goal.mine" class="panel goal-subagent-limit-panel" data-testid="goal-subagent-limit-panel" style="margin-top: 14px">
@@ -93,30 +68,95 @@
           协调者可同时运行的子 Agent 数量上限（1–10，默认 {{ SUBAGENT_LIMIT_DEFAULT }}）。当前生效：<b data-testid="goal-subagent-limit-effective">{{ subagentLimitEffective }}</b><template v-if="subagentRunningText"> · {{ subagentRunningText }}</template>
         </div>
       </div>
-      <div class="row" style="gap: 8px; align-items: center">
-        <input
-          v-model="subagentLimitInput"
-          type="number"
-          min="1"
-          max="10"
-          step="1"
-          inputmode="numeric"
-          style="width: 84px"
-          data-testid="goal-subagent-limit-input"
-          :disabled="subagentLimitSaving"
-          @keyup.enter="saveSubagentLimit"
-        />
-        <button
-          type="button"
-          class="small primary"
-          data-testid="goal-subagent-limit-save"
-          :disabled="subagentLimitSaving"
-          @click="saveSubagentLimit"
-        >{{ subagentLimitSaving ? '保存中…' : '保存' }}</button>
-      </div>
+      <button
+        type="button"
+        class="small"
+        data-testid="goal-subagent-limit-edit"
+        @click="openSubagentLimitDialog"
+      >编辑</button>
     </div>
-    <p v-if="subagentLimitError" class="failure-box" role="alert" data-testid="goal-subagent-limit-error" style="margin-top: 8px">{{ subagentLimitError }}</p>
   </section>
+
+  <el-dialog
+    v-model="askTimeoutOpen"
+    title="提问超时自动继续"
+    width="min(520px, 96vw)"
+    data-testid="goal-ask-timeout-dialog"
+    @closed="askTimeoutError = ''"
+  >
+    <form @submit.prevent="saveAskTimeout">
+      <p class="muted" style="margin-top: 0">
+        协调者通过提问工具提问后，超过设定时间无人回答，平台会告知协调者「提问超时」并让它按自己的思路自助继续，避免阻塞实验；设为 0 表示关闭（一直等待人工回答）。
+      </p>
+      <label style="display: block">
+        超时时间（分钟，0 表示关闭，最多 {{ ASK_TIMEOUT_MAX }} 分钟）
+        <div class="row" style="gap: 8px; align-items: center; margin-top: 6px">
+          <input
+            v-model="askTimeoutInput"
+            type="number"
+            min="0"
+            :max="ASK_TIMEOUT_MAX"
+            step="1"
+            inputmode="numeric"
+            style="width: 120px"
+            data-testid="goal-ask-timeout-input"
+            :disabled="askTimeoutSaving"
+            @change="loadAskTimeoutPreview"
+          />
+          <small class="muted">分钟</small>
+        </div>
+      </label>
+      <p v-if="askTimeoutError" class="failure-box" role="alert" data-testid="goal-ask-timeout-error" style="margin-top: 8px">{{ askTimeoutError }}</p>
+      <details class="ask-timeout-preview" data-testid="goal-ask-timeout-preview" style="margin-top: 10px">
+        <summary>超时后发给 Agent 的 Prompt 预览</summary>
+        <small class="muted">示例问题「是否继续派发第 10 个实验？」，实际会替换为协调者当时提出的问题与已等待分钟数。</small>
+        <p v-if="askTimeoutPreviewLoading && !askTimeoutPreviewText" class="muted">加载预览中…</p>
+        <pre v-else-if="askTimeoutPreviewEnabled" data-testid="goal-ask-timeout-preview-text">{{ askTimeoutPreviewText }}</pre>
+        <p v-else class="muted" data-testid="goal-ask-timeout-preview-disabled">已关闭（0 分钟）：超时后不会发送任何消息，协调者会一直等待人工回答。</p>
+      </details>
+      <div class="row" style="justify-content: flex-end; margin-top: 12px">
+        <button type="button" class="small" data-testid="goal-ask-timeout-cancel" :disabled="askTimeoutSaving" @click="askTimeoutOpen = false">取消</button>
+        <button type="button" class="small primary" data-testid="goal-ask-timeout-save" :disabled="askTimeoutSaving" @click="saveAskTimeout">{{ askTimeoutSaving ? '保存中…' : '保存' }}</button>
+      </div>
+    </form>
+  </el-dialog>
+
+  <el-dialog
+    v-model="subagentLimitOpen"
+    title="子 Agent 并发上限"
+    width="min(440px, 96vw)"
+    data-testid="goal-subagent-limit-dialog"
+    @closed="subagentLimitError = ''"
+  >
+    <form @submit.prevent="saveSubagentLimit">
+      <p class="muted" style="margin-top: 0">
+        协调者可同时运行的子 Agent 数量上限（{{ SUBAGENT_LIMIT_MIN }}–{{ SUBAGENT_LIMIT_MAX }}，默认 {{ SUBAGENT_LIMIT_DEFAULT }}）。
+        <template v-if="subagentRunningText">当前{{ subagentRunningText }}。</template>
+      </p>
+      <label style="display: block">
+        并发上限
+        <div class="row" style="gap: 8px; align-items: center; margin-top: 6px">
+          <input
+            v-model="subagentLimitInput"
+            type="number"
+            :min="SUBAGENT_LIMIT_MIN"
+            :max="SUBAGENT_LIMIT_MAX"
+            step="1"
+            inputmode="numeric"
+            style="width: 100px"
+            data-testid="goal-subagent-limit-input"
+            :disabled="subagentLimitSaving"
+          />
+          <small class="muted">个</small>
+        </div>
+      </label>
+      <p v-if="subagentLimitError" class="failure-box" role="alert" data-testid="goal-subagent-limit-error" style="margin-top: 8px">{{ subagentLimitError }}</p>
+      <div class="row" style="justify-content: flex-end; margin-top: 12px">
+        <button type="button" class="small" data-testid="goal-subagent-limit-cancel" :disabled="subagentLimitSaving" @click="subagentLimitOpen = false">取消</button>
+        <button type="button" class="small primary" data-testid="goal-subagent-limit-save" :disabled="subagentLimitSaving" @click="saveSubagentLimit">{{ subagentLimitSaving ? '保存中…' : '保存' }}</button>
+      </div>
+    </form>
+  </el-dialog>
 
   <section v-if="goal.mine" class="panel goal-subagents-panel" data-testid="goal-subagents-panel" style="margin-top: 14px">
     <div class="row" style="justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap">
@@ -283,6 +323,15 @@ const ASK_TIMEOUT_MAX = 1440
 const askTimeoutInput = ref(String(ASK_TIMEOUT_DEFAULT))
 const askTimeoutSaving = ref(false)
 const askTimeoutError = ref('')
+const askTimeoutOpen = ref(false)
+
+/** 打开弹窗：以当前生效值回填输入框并拉取对应预览 */
+function openAskTimeoutDialog() {
+  askTimeoutError.value = ''
+  askTimeoutInput.value = String(askTimeoutEffective.value)
+  askTimeoutOpen.value = true
+  void loadAskTimeoutPreview()
+}
 
 function normalizeAskTimeout(value: any): number {
   const n = Number(value)
@@ -328,8 +377,9 @@ async function loadAskTimeoutPreview() {
 watch(
   () => props.goal?.ask_timeout_minutes,
   (val) => {
+    // 弹窗打开时不回填，避免周期刷新覆盖用户正在编辑的输入
+    if (askTimeoutOpen.value) return
     askTimeoutInput.value = String(normalizeAskTimeout(val))
-    void loadAskTimeoutPreview()
   },
   { immediate: true },
 )
@@ -338,8 +388,8 @@ watch(
   (id, prev) => {
     if (id === prev) return
     askTimeoutError.value = ''
+    askTimeoutOpen.value = false
     askTimeoutInput.value = String(normalizeAskTimeout(props.goal?.ask_timeout_minutes))
-    void loadAskTimeoutPreview()
   },
 )
 
@@ -359,7 +409,7 @@ async function saveAskTimeout() {
     const saved = normalizeAskTimeout(res && typeof res === 'object' && 'ask_timeout_minutes' in res ? res.ask_timeout_minutes : n)
     askTimeoutInput.value = String(saved)
     if (props.goal?.id === g.id) props.goal.ask_timeout_minutes = saved
-    void loadAskTimeoutPreview()
+    askTimeoutOpen.value = false
     ElMessage.success(saved > 0 ? `提问超时已设为 ${saved} 分钟` : '提问超时已关闭')
   } catch (e) {
     askTimeoutError.value = errText(e)
@@ -376,6 +426,14 @@ const SUBAGENT_LIMIT_MAX = 10
 const subagentLimitInput = ref(String(SUBAGENT_LIMIT_DEFAULT))
 const subagentLimitSaving = ref(false)
 const subagentLimitError = ref('')
+const subagentLimitOpen = ref(false)
+
+/** 打开弹窗：以当前生效值回填输入框 */
+function openSubagentLimitDialog() {
+  subagentLimitError.value = ''
+  subagentLimitInput.value = String(subagentLimitEffective.value)
+  subagentLimitOpen.value = true
+}
 
 function normalizeSubagentLimit(value: any): number {
   const n = Number(value)
@@ -394,10 +452,11 @@ const subagentRunningText = computed(() => {
   return Number.isFinite(n) && n >= 0 ? `运行中 ${n} 个` : ''
 })
 
-// 目标刷新时同步后端返回的生效值；仅在值变化时回填输入框，避免周期刷新覆盖用户正在编辑的内容
+// 目标刷新时同步后端返回的生效值；弹窗打开时不回填，避免周期刷新覆盖用户正在编辑的输入
 watch(
   () => props.goal?.subagent_max_parallel,
   (val) => {
+    if (subagentLimitOpen.value) return
     subagentLimitInput.value = String(normalizeSubagentLimit(val))
   },
   { immediate: true },
@@ -407,6 +466,7 @@ watch(
   (id, prev) => {
     if (id === prev) return
     subagentLimitError.value = ''
+    subagentLimitOpen.value = false
     subagentLimitInput.value = String(normalizeSubagentLimit(props.goal?.subagent_max_parallel))
   },
 )
@@ -428,6 +488,7 @@ async function saveSubagentLimit() {
     const saved = Number.isFinite(savedRaw) && savedRaw >= SUBAGENT_LIMIT_MIN && savedRaw <= SUBAGENT_LIMIT_MAX ? savedRaw : n
     subagentLimitInput.value = String(saved)
     if (props.goal?.id === g.id) props.goal.subagent_max_parallel = saved
+    subagentLimitOpen.value = false
     ElMessage.success('子 Agent 并发上限已保存')
   } catch (e) {
     subagentLimitError.value = errText(e)

@@ -107,6 +107,12 @@ async function mountChat(state: MountState) {
   return wrapper
 }
 
+async function openEnvSelectDialog(wrapper: any) {
+  await wrapper.find('[data-testid="chat-env-edit"]').trigger('click')
+  await flushPromises()
+  return wrapper.find('[data-testid="chat-env-select-dialog"]')
+}
+
 async function fillEnvForm(wrapper: any, name = '新训练机 4090') {
   await wrapper.find('[data-testid="env-name-input"]').setValue(name)
   await wrapper.find('[data-testid="env-host-input"]').setValue('10.0.0.9')
@@ -239,8 +245,9 @@ describe('ChatView 新建并绑定运行环境', () => {
     expect(api.put).toHaveBeenCalledWith('/projects/chat-drafts/1/training-env', { env_id: ENV.id })
     const errorCalls = vi.mocked(ElMessage.error).mock.calls.map((c) => String(c[0]))
     expect(errorCalls.some((m) => m.includes('已创建成功，但自动绑定失败') && m.includes('草稿已失效'))).toBe(true)
-    // 列表已刷新：下拉中可选新环境，草稿仍为模拟模式可手动选择
-    const optionValues = wrapper.findAll('[data-testid="chat-env-select"] option').map((o) => o.attributes('value'))
+    // 列表已刷新：切换运行环境弹窗中可选新环境，草稿仍为模拟模式可手动选择
+    const dialog = await openEnvSelectDialog(wrapper)
+    const optionValues = dialog.findAll('[data-testid="chat-env-select"] option').map((o: any) => o.attributes('value'))
     expect(optionValues).toContain(String(ENV.id))
     expect(wrapper.find('[data-testid="chat-env-mode-tag"]').text()).toBe('模拟模式')
     expect(wrapper.find('[data-testid="env-name-input"]').exists()).toBe(false)
@@ -271,12 +278,17 @@ describe('ChatView 新建并绑定运行环境', () => {
     vi.mocked(api.put).mockResolvedValue(draftDto({ env_id: ENV.id, env: envRef(ENV) }))
     const wrapper = await mountChat(state)
 
-    const select = wrapper.find('[data-testid="chat-env-select"]')
-    expect(select.findAll('option').map((o) => o.attributes('value'))).toContain(String(ENV.id))
+    // 页面不再内联放下拉框；点击「切换运行环境」弹窗内选择
+    expect(wrapper.find('[data-testid="chat-env-select"]').exists()).toBe(false)
+    const dialog = await openEnvSelectDialog(wrapper)
+    const select = dialog.find('[data-testid="chat-env-select"]')
+    expect(select.findAll('option').map((o: any) => o.attributes('value'))).toContain(String(ENV.id))
     await select.setValue(String(ENV.id))
+    await dialog.find('[data-testid="chat-env-select-save"]').trigger('click')
     await flushPromises()
 
     expect(api.put).toHaveBeenCalledWith('/projects/chat-drafts/1/training-env', { env_id: ENV.id })
+    expect(wrapper.find('[data-testid="chat-env-select-dialog"]').exists()).toBe(false)
     expect(wrapper.find('[data-testid="chat-env-mode-tag"]').text()).toBe('真实训练')
     expect(wrapper.find('[data-testid="chat-env-line"]').text()).toContain('新训练机 4090')
     expect(vi.mocked(ElMessage.success).mock.calls.map((c) => String(c[0])).some((m) => m.includes('运行环境已更新'))).toBe(true)
@@ -294,19 +306,32 @@ describe('ChatView 新建并绑定运行环境', () => {
     }
     const wrapper = await mountChat(state)
 
-    const trainText = wrapper.findAll('[data-testid="chat-env-select"] option').map((o) => o.text()).join('|')
+    const trainDialog = await openEnvSelectDialog(wrapper)
+    const trainText = trainDialog.findAll('[data-testid="chat-env-select"] option').map((o: any) => o.text()).join('|')
     expect(trainText).toContain('训练机 A')
     expect(trainText).not.toContain('测试机 B')
     expect(trainText).not.toContain('繁衍机 C')
+    await trainDialog.find('[data-testid="chat-env-select-cancel"]').trigger('click')
+    await flushPromises()
 
-    const testText = wrapper.findAll('[data-testid="chat-test-env-select"] option').map((o) => o.text()).join('|')
+    // 测试环境弹窗：只列测试环境
+    await wrapper.find('[data-testid="chat-test-env-edit"]').trigger('click')
+    await flushPromises()
+    const testDialog = wrapper.find('[data-testid="chat-env-select-dialog"]')
+    const testText = testDialog.findAll('[data-testid="chat-env-select"] option').map((o: any) => o.text()).join('|')
     expect(testText).toContain('测试机 B')
     expect(testText).not.toContain('训练机 A')
     expect(testText).not.toContain('繁衍机 C')
+    await testDialog.find('[data-testid="chat-env-select-cancel"]').trigger('click')
+    await flushPromises()
 
-    expect(wrapper.find('[data-testid="chat-breed-env-option-3"]').exists()).toBe(true)
-    expect(wrapper.find('[data-testid="chat-breed-env-option-1"]').exists()).toBe(false)
-    expect(wrapper.find('[data-testid="chat-breed-env-option-2"]').exists()).toBe(false)
+    // 繁衍环境弹窗：只列繁衍环境
+    await wrapper.find('[data-testid="chat-breed-env-edit"]').trigger('click')
+    await flushPromises()
+    const breedDialog = wrapper.find('[data-testid="chat-env-multi-dialog"]')
+    expect(breedDialog.find('[data-testid="chat-breed-env-option-3"]').exists()).toBe(true)
+    expect(breedDialog.find('[data-testid="chat-breed-env-option-1"]').exists()).toBe(false)
+    expect(breedDialog.find('[data-testid="chat-breed-env-option-2"]').exists()).toBe(false)
     wrapper.unmount()
   })
 

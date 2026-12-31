@@ -1,6 +1,7 @@
 import { flushPromises, mount } from '@vue/test-utils'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createPinia, setActivePinia } from 'pinia'
+import { defineComponent, h } from 'vue'
 
 vi.mock('../src/api/client', async () => (await import('./helpers/mockApiClient')).apiClientMock())
 vi.mock('element-plus/es/components/message/index', async () => (await import('./helpers/elementPlusMessageMock')).elementPlusMessageMock())
@@ -21,10 +22,19 @@ function history(overrides: Record<string, any> = {}): any {
   }
 }
 
+const ElDialogStub = defineComponent({
+  name: 'ElDialog',
+  props: { modelValue: Boolean, title: String },
+  emits: ['update:modelValue'],
+  setup(props, { slots }) {
+    return () => (props.modelValue ? h('div', { class: 'el-dialog' }, [h('h3', props.title || ''), slots.default?.()]) : null)
+  },
+})
+
 function mountPanel(props: Record<string, any> = {}) {
   return mount(DirectorChatPanel, {
     props: { projectId: 7, goalId: 4, ...props },
-    global: { stubs: { teleport: true } },
+    global: { stubs: { teleport: true, 'el-dialog': ElDialogStub } },
   })
 }
 
@@ -45,44 +55,74 @@ afterEach(() => {
 })
 
 describe('DirectorChatPanel 定时复盘设置 + 模型训练专家生成战略按钮', () => {
-  it('加载定时复盘设置；输入 0 提示不开启复盘；保存调用 PUT 并提示已保存', async () => {
+  it('页面只展示当前复盘间隔与编辑按钮；点击弹窗内输入 0 提示不开启复盘，保存调用 PUT 并关闭弹窗', async () => {
     const wrapper = mountPanel()
     await flushPromises()
 
     expect(getDirectorReviewSettings).toHaveBeenCalledWith(7)
-    const input = wrapper.find('[data-testid="director-review-interval-input"]')
-    expect(input.exists()).toBe(true)
+    // 页面只做展示，不再放输入框与保存按钮
+    expect(wrapper.find('[data-testid="director-review-interval-value"]').text()).toBe('60 分钟')
+    expect(wrapper.find('[data-testid="director-review-interval-input"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="director-review-interval-save"]').exists()).toBe(false)
+
+    await wrapper.find('[data-testid="director-review-interval-edit"]').trigger('click')
+    await flushPromises()
+    const dialog = wrapper.find('[data-testid="director-review-interval-dialog"]')
+    expect(dialog.exists()).toBe(true)
+    const input = dialog.find('[data-testid="director-review-interval-input"]')
     expect((input.element as HTMLInputElement).value).toBe('60')
-    expect(wrapper.find('[data-testid="director-review-interval-input"]').element.getAttribute('placeholder')).toBe('每 N 分钟')
-    expect(wrapper.text()).toContain('分钟')
+    expect(input.element.getAttribute('placeholder')).toBe('每 N 分钟')
     expect(wrapper.find('[data-testid="director-review-interval-off"]').exists()).toBe(false)
 
     await input.setValue('0')
     expect(wrapper.find('[data-testid="director-review-interval-off"]').text()).toContain('0 表示不开启复盘')
-    await wrapper.find('[data-testid="director-review-interval-save"]').trigger('click')
+    await dialog.find('[data-testid="director-review-interval-save"]').trigger('click')
     await flushPromises()
     expect(saveDirectorReviewSettings).toHaveBeenCalledWith(7, 0)
     expect(ElMessage.success).toHaveBeenCalledWith('定时复盘设置已保存')
-    expect(wrapper.find('[data-testid="director-review-interval-error"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="director-review-interval-dialog"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="director-review-interval-value"]').text()).toBe('0 分钟')
 
-    await input.setValue('30')
-    await wrapper.find('[data-testid="director-review-interval-save"]').trigger('click')
+    await wrapper.find('[data-testid="director-review-interval-edit"]').trigger('click')
+    await flushPromises()
+    const dialog2 = wrapper.find('[data-testid="director-review-interval-dialog"]')
+    await dialog2.find('[data-testid="director-review-interval-input"]').setValue('30')
+    await dialog2.find('[data-testid="director-review-interval-save"]').trigger('click')
     await flushPromises()
     expect(saveDirectorReviewSettings).toHaveBeenLastCalledWith(7, 30)
+    expect(wrapper.find('[data-testid="director-review-interval-value"]').text()).toBe('30 分钟')
     wrapper.unmount()
   })
 
-  it('保存失败显示错误；负数不合法时禁用保存', async () => {
+  it('保存失败显示错误且弹窗保持打开；负数不合法时禁用保存', async () => {
     vi.mocked(saveDirectorReviewSettings).mockRejectedValueOnce(new Error('间隔需要在 0-10080 分钟之间'))
     const wrapper = mountPanel()
     await flushPromises()
-    await wrapper.find('[data-testid="director-review-interval-input"]').setValue('15')
-    await wrapper.find('[data-testid="director-review-interval-save"]').trigger('click')
+    await wrapper.find('[data-testid="director-review-interval-edit"]').trigger('click')
     await flushPromises()
-    expect(wrapper.find('[data-testid="director-review-interval-error"]').text()).toContain('间隔需要在 0-10080 分钟之间')
+    const dialog = wrapper.find('[data-testid="director-review-interval-dialog"]')
+    await dialog.find('[data-testid="director-review-interval-input"]').setValue('15')
+    await dialog.find('[data-testid="director-review-interval-save"]').trigger('click')
+    await flushPromises()
+    expect(dialog.find('[data-testid="director-review-interval-error"]').text()).toContain('间隔需要在 0-10080 分钟之间')
+    expect(wrapper.find('[data-testid="director-review-interval-dialog"]').exists()).toBe(true)
 
-    await wrapper.find('[data-testid="director-review-interval-input"]').setValue('-5')
-    expect(wrapper.find('[data-testid="director-review-interval-save"]').attributes('disabled')).toBeDefined()
+    await dialog.find('[data-testid="director-review-interval-input"]').setValue('-5')
+    expect(dialog.find('[data-testid="director-review-interval-save"]').attributes('disabled')).toBeDefined()
+    wrapper.unmount()
+  })
+
+  it('取消编辑不调用保存接口', async () => {
+    const wrapper = mountPanel()
+    await flushPromises()
+    await wrapper.find('[data-testid="director-review-interval-edit"]').trigger('click')
+    await flushPromises()
+    const dialog = wrapper.find('[data-testid="director-review-interval-dialog"]')
+    await dialog.find('[data-testid="director-review-interval-input"]').setValue('5')
+    await dialog.find('[data-testid="director-review-interval-cancel"]').trigger('click')
+    await flushPromises()
+    expect(saveDirectorReviewSettings).not.toHaveBeenCalled()
+    expect(wrapper.find('[data-testid="director-review-interval-value"]').text()).toBe('60 分钟')
     wrapper.unmount()
   })
 

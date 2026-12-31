@@ -278,14 +278,13 @@
         <div class="row" style="gap: 8px">
           <h2 style="margin: 0">项目档案</h2>
           <span class="tag gray" data-testid="project-type-badge">{{ projectTypeLabel }}</span>
-          <template v-if="project.mine">
-            <select v-model="typeDraft" data-testid="project-type-select" :disabled="typeSaving">
-              <option v-for="o in typeOptions" :key="o.value" :value="o.value">{{ o.label }}</option>
-            </select>
-            <button class="small" data-testid="project-type-save" :disabled="!typeCanSave" @click="saveProjectType">
-              {{ typeSaving ? '保存中…' : '修改类型' }}
-            </button>
-          </template>
+          <button
+            v-if="project.mine"
+            type="button"
+            class="small"
+            data-testid="project-type-edit"
+            @click="openProjectTypeDialog"
+          >修改类型</button>
         </div>
         <button v-if="project.mine" class="small" data-testid="project-profile-edit" @click="openProfileEdit">编辑档案</button>
       </div>
@@ -526,24 +525,20 @@
         尚未校验。{{ project.mine ? '点击「校验契约」检查参考训练工程。' : '项目属主可执行校验。' }}
       </p>
       <div v-if="project.mine" class="run-command-box" data-testid="project-run-command">
-        <label>
-          <span>默认训练启动命令（可选）</span>
-          <input
-            v-model="runCommandDraft"
-            data-testid="project-run-command-input"
-            placeholder="留空使用平台默认；例如 torchrun --nproc_per_node={gpu_count} train.py --seed {seed}"
-            maxlength="1000"
-          />
-        </label>
-        <div class="row" style="gap: 6px; align-items: center">
+        <div class="row" style="justify-content: space-between; align-items: flex-start; gap: 10px">
+          <div style="min-width: 0">
+            <span>默认训练启动命令（可选）</span>
+            <div class="mono" data-testid="project-run-command-value" style="margin-top: 4px; overflow-wrap: anywhere">
+              {{ project.run_command || '未设置（留空使用平台默认）' }}
+            </div>
+            <small class="muted">支持占位符 {seed} {device} {script} {serial} {config} {gpu_count} {gpu_ids} {devices} {cuda_visible_devices}；已有 run.sh 时优先使用 run.sh。</small>
+          </div>
           <button
             type="button"
             class="small"
-            data-testid="project-run-command-save"
-            :disabled="runCommandSaving || runCommandDraft.trim() === (project.run_command || '')"
-            @click="saveRunCommand"
-          >{{ runCommandSaving ? '保存中…' : '保存命令' }}</button>
-          <small class="muted">支持占位符 {seed} {device} {script} {serial} {config} {gpu_count} {gpu_ids} {devices} {cuda_visible_devices}；已有 run.sh 时优先使用 run.sh。</small>
+            data-testid="project-run-command-edit"
+            @click="openRunCommandDialog"
+          >编辑命令</button>
         </div>
       </div>
     </section>
@@ -577,6 +572,65 @@
       </div>
     </section>
 
+    <el-dialog
+      v-model="typeDialogOpen"
+      title="修改项目类型"
+      width="min(480px, 96vw)"
+      data-testid="project-type-dialog"
+      @closed="typeSaving = false"
+    >
+      <form @submit.prevent="saveProjectType">
+        <p class="muted" style="margin-top: 0">
+          修改项目类型将生成新的配置版本；已有目标保持原指标定义，新建目标按新类型配置；切离语音唤醒会清空测试集类型。
+        </p>
+        <label style="display: block">
+          项目类型
+          <select v-model="typeDraft" data-testid="project-type-select" :disabled="typeSaving" style="margin-top: 6px; width: 100%">
+            <option v-for="o in typeOptions" :key="o.value" :value="o.value">{{ o.label }}</option>
+          </select>
+        </label>
+        <div class="row" style="justify-content: flex-end; margin-top: 12px">
+          <button type="button" class="small" data-testid="project-type-cancel" :disabled="typeSaving" @click="typeDialogOpen = false">取消</button>
+          <button type="button" class="small primary" data-testid="project-type-save" :disabled="!typeCanSave" @click="saveProjectType">
+            {{ typeSaving ? '保存中…' : '保存' }}
+          </button>
+        </div>
+      </form>
+    </el-dialog>
+    <el-dialog
+      v-model="runCommandOpen"
+      title="默认训练启动命令"
+      width="min(640px, 96vw)"
+      data-testid="project-run-command-dialog"
+      @closed="runCommandSaving = false"
+    >
+      <form @submit.prevent="saveRunCommand">
+        <p class="muted" style="margin-top: 0">
+          可选。留空使用平台默认；例如 torchrun --nproc_per_node={gpu_count} train.py --seed {seed}。
+          支持占位符 {seed} {device} {script} {serial} {config} {gpu_count} {gpu_ids} {devices} {cuda_visible_devices}；已有 run.sh 时优先使用 run.sh。
+        </p>
+        <label style="display: block">
+          启动命令
+          <input
+            v-model="runCommandDraft"
+            data-testid="project-run-command-input"
+            placeholder="留空使用平台默认"
+            maxlength="1000"
+            style="margin-top: 6px; width: 100%"
+          />
+        </label>
+        <div class="row" style="justify-content: flex-end; margin-top: 12px">
+          <button type="button" class="small" data-testid="project-run-command-cancel" :disabled="runCommandSaving" @click="runCommandOpen = false">取消</button>
+          <button
+            type="button"
+            class="small primary"
+            data-testid="project-run-command-save"
+            :disabled="runCommandSaving || runCommandDraft.trim() === (project.run_command || '')"
+            @click="saveRunCommand"
+          >{{ runCommandSaving ? '保存中…' : '保存' }}</button>
+        </div>
+      </form>
+    </el-dialog>
     <el-dialog
       v-model="profileOpen"
       title="编辑项目档案"
@@ -973,7 +1027,6 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import type { ComputedRef } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus/es/components/message/index'
-import { ElMessageBox } from 'element-plus/es/components/message-box/index'
 import {
   api,
   bindProjectBreedEnvs,
@@ -1048,9 +1101,19 @@ const contractFixBusy = ref(false)
 const contractError = ref('')
 const runCommandDraft = ref('')
 const runCommandSaving = ref(false)
+const runCommandOpen = ref(false)
+
+/** 打开启动命令编辑弹窗：回填当前命令 */
+function openRunCommandDialog() {
+  runCommandDraft.value = String(project.value?.run_command || '')
+  runCommandOpen.value = true
+}
 watch(
   () => project.value?.run_command,
-  (value) => { runCommandDraft.value = String(value || '') },
+  (value) => {
+    if (runCommandOpen.value) return
+    runCommandDraft.value = String(value || '')
+  },
   { immediate: true },
 )
 const projectContract = computed<ProjectContract | null>(() => project.value?.contract ?? null)
@@ -1180,6 +1243,13 @@ const DEFAULT_TYPE_OPTIONS: TaskTypeOption[] = [
 
 const typeDraft = ref('')
 const typeSaving = ref(false)
+const typeDialogOpen = ref(false)
+
+/** 打开项目类型编辑弹窗：回填当前类型 */
+function openProjectTypeDialog() {
+  typeDraft.value = String(project.value?.task_type ?? '')
+  typeDialogOpen.value = true
+}
 
 const typeOptions = computed<TaskTypeOption[]>(() => {
   const p = project.value
@@ -1203,6 +1273,7 @@ const typeCanSave = computed(() => {
 watch(
   () => project.value?.task_type,
   (v) => {
+    if (typeDialogOpen.value) return
     typeDraft.value = String(v ?? '')
   },
   { immediate: true },
@@ -1212,16 +1283,6 @@ async function saveProjectType() {
   const p = project.value
   if (!p || !typeCanSave.value) return
   const next = typeDraft.value
-  try {
-    await ElMessageBox.confirm(
-      '修改项目类型将生成新的配置版本；已有目标保持原指标定义，新建目标按新类型配置；切离语音唤醒会清空测试集类型。',
-      '修改项目类型',
-      { type: 'warning', confirmButtonText: '确认修改', cancelButtonText: '取消' },
-    )
-  } catch {
-    return
-  }
-  if (!project.value || project.value.id !== p.id) return
   typeSaving.value = true
   try {
     const res = await api.put<Project>(`/projects/${p.id}/task-type`, { task_type: next })
@@ -1232,6 +1293,7 @@ async function saveProjectType() {
     } else {
       await load()
     }
+    typeDialogOpen.value = false
     ElMessage.success('项目类型已更新')
   } catch (e) {
     typeDraft.value = String(project.value?.task_type ?? p.task_type ?? '')
@@ -2155,6 +2217,7 @@ async function saveRunCommand() {
     })
     project.value = res
     runCommandDraft.value = String(res.run_command || '')
+    runCommandOpen.value = false
     ElMessage.success('训练启动命令已保存')
   } catch (e) {
     ElMessage.error(errText(e))

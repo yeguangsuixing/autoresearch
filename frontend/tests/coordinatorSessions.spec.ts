@@ -3,6 +3,7 @@ import { openCoordinatorWindow } from './coordinatorWindow'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createPinia, setActivePinia } from 'pinia'
 import { reactive } from 'vue'
+import { defineComponent, h } from 'vue'
 
 vi.mock('../src/api/client', async () =>
   (await import('./helpers/mockApiClient')).apiClientMock({
@@ -102,7 +103,14 @@ const stubs = {
   DatasetEditorDialog: true,
   ExperimentAgentDialog: true,
   teleport: true,
-  'el-dialog': true,
+  'el-dialog': defineComponent({
+    name: 'ElDialog',
+    props: { modelValue: Boolean, title: String },
+    emits: ['update:modelValue'],
+    setup(props, { slots }) {
+      return () => (props.modelValue ? h('div', { class: 'el-dialog' }, [h('h3', props.title || ''), slots.default?.()]) : null)
+    },
+  }),
   'el-dropdown': true,
   'el-dropdown-menu': true,
   'el-dropdown-item': true,
@@ -320,23 +328,37 @@ describe('目标详情页协调者对话多会话', () => {
     await flushPromises()
 
     await sessionItem(wrapper, 2).find('[data-testid="goal-chat-rename-session"]').trigger('click')
-    const input = wrapper.find('[data-testid="goal-chat-session-title-input"]')
+    await flushPromises()
+    // 列表项不再内联显示输入框；改名弹窗内才出现输入框
+    expect(sessionItem(wrapper, 2).find('[data-testid="goal-chat-session-title-input"]').exists()).toBe(false)
+    const dialog = wrapper.find('[data-testid="goal-chat-session-rename-dialog"]')
+    expect(dialog.exists()).toBe(true)
+    const input = dialog.find('[data-testid="goal-chat-session-title-input"]')
     expect(input.exists()).toBe(true)
     expect(input.attributes('maxlength')).toBe('120')
+    expect((input.element as HTMLInputElement).value).toBe('旧标题')
     await input.setValue('新的会话名')
-    await wrapper.find('[data-testid="goal-chat-session-title-save"]').trigger('click')
+    await dialog.find('[data-testid="goal-chat-session-title-save"]').trigger('click')
     await flushPromises()
 
     expect(api.patch).toHaveBeenCalledWith('/goals/4/coordinator/sessions/2', { title: '新的会话名' })
     expect(sessionItem(wrapper, 2).text()).toContain('新的会话名')
     expect(useWindowsStore().items['goal-coordinator-2'].title).toBe('新的会话名')
+    expect(wrapper.find('[data-testid="goal-chat-session-rename-dialog"]').exists()).toBe(false)
 
     // 超过 120 字：保存按钮禁用，不发起 PATCH
     await sessionItem(wrapper, 2).find('[data-testid="goal-chat-rename-session"]').trigger('click')
-    const longInput = wrapper.find('[data-testid="goal-chat-session-title-input"]')
+    await flushPromises()
+    const dialog2 = wrapper.find('[data-testid="goal-chat-session-rename-dialog"]')
+    const longInput = dialog2.find('[data-testid="goal-chat-session-title-input"]')
     await longInput.setValue('长'.repeat(121))
-    expect(wrapper.find('[data-testid="goal-chat-session-title-save"]').attributes('disabled')).toBeDefined()
+    expect(dialog2.find('[data-testid="goal-chat-session-title-save"]').attributes('disabled')).toBeDefined()
     expect(api.patch).toHaveBeenCalledTimes(1)
+    // 取消编辑不调用接口
+    await dialog2.find('[data-testid="goal-chat-session-title-cancel"]').trigger('click')
+    await flushPromises()
+    expect(api.patch).toHaveBeenCalledTimes(1)
+    expect(wrapper.find('[data-testid="goal-chat-session-rename-dialog"]').exists()).toBe(false)
     wrapper.unmount()
   })
 

@@ -155,6 +155,20 @@ beforeEach(() => {
 })
 
 describe('OpsView 网络搜索系统配置', () => {
+  it('页面只展示状态与「配置网络搜索」按钮，配置表单在弹窗内', async () => {
+    const wrapper = await openSearchTab()
+    expect(wrapper.find('[data-testid="ops-search-config-edit"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="ops-search-status"]').exists()).toBe(true)
+    // 表单不在状态区（页面）里，而在配置弹窗里
+    const statusSection = wrapper.find('[data-testid="ops-search-status"]').element.closest('section') as HTMLElement
+    expect(statusSection.querySelector('[data-testid="ops-search-form"]')).toBeNull()
+    expect(wrapper.find('[data-testid="ops-search-config-dialog"] [data-testid="ops-search-form"]').exists()).toBe(true)
+    // 点击按钮打开弹窗，回填当前生效配置
+    await wrapper.find('[data-testid="ops-search-config-edit"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="ops-search-config-dialog"] [data-testid="ops-search-provider"]').element).toBeTruthy()
+  })
+
   it('点击「网络搜索」页签加载状态与内网站点列表，展示说明文案与表单回填', async () => {
     const wrapper = await openSearchTab()
     expect(wrapper.find('[data-testid="ops-tab-search"]').classes()).toContain('on')

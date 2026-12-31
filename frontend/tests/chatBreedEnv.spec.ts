@@ -103,6 +103,12 @@ async function mountChat(state: MountState) {
   return wrapper
 }
 
+async function openBreedDialog(wrapper: any) {
+  await wrapper.find('[data-testid="chat-breed-env-edit"]').trigger('click')
+  await flushPromises()
+  return wrapper.find('[data-testid="chat-env-multi-dialog"]')
+}
+
 function bindResponder(state: MountState) {
   vi.mocked(bindDraftBreedEnvs).mockImplementation(async (_draftId: number, ids: number[]) => {
     const next = draftDto({
@@ -122,7 +128,7 @@ describe('ChatView 繁衍环境（草稿多选）', () => {
     vi.clearAllMocks()
   })
 
-  it('回显 draft.breed_env_ids 并显示已选数量与已绑定名称', async () => {
+  it('回显 draft.breed_env_ids 并显示已选数量与已绑定名称；页面只展示，弹窗内回显勾选', async () => {
     const state: MountState = {
       draft: draftDto({ breed_env_ids: [1, 3] }),
       envs: [makeEnv(1, '繁衍机A', '10.0.0.1'), makeEnv(2, '繁衍机B', '10.0.0.2'), makeEnv(3, '繁衍机C', '10.0.0.3')],
@@ -135,15 +141,19 @@ describe('ChatView 繁衍环境（草稿多选）', () => {
     expect(wrapper.find('[data-testid="chat-breed-env-count"]').text()).toBe('已选 2 台')
     expect(wrapper.find('[data-testid="chat-breed-env-names"]').text()).toContain('繁衍机A')
     expect(wrapper.find('[data-testid="chat-breed-env-names"]').text()).toContain('繁衍机C')
+    // 页面内不再直接放复选框
+    expect(wrapper.find('[data-testid="chat-breed-env-option-1"]').exists()).toBe(false)
 
-    const cb = (id: number) => wrapper.find(`[data-testid="chat-breed-env-option-${id}"] input`).element as HTMLInputElement
+    const dialog = await openBreedDialog(wrapper)
+    expect(dialog.exists()).toBe(true)
+    const cb = (id: number) => dialog.find(`[data-testid="chat-breed-env-option-${id}"] input`).element as HTMLInputElement
     expect(cb(1).checked).toBe(true)
     expect(cb(2).checked).toBe(false)
     expect(cb(3).checked).toBe(true)
     expect(api.put).not.toHaveBeenCalled()
   })
 
-  it('未绑定时显示未绑定', async () => {
+  it('未绑定时显示未绑定；打开弹窗可见候选环境', async () => {
     const state: MountState = {
       draft: draftDto(),
       envs: [makeEnv(1, '繁衍机A', '10.0.0.1')],
@@ -152,8 +162,9 @@ describe('ChatView 繁衍环境（草稿多选）', () => {
 
     expect(wrapper.find('[data-testid="chat-breed-env-count"]').text()).toBe('未绑定')
     expect(wrapper.find('[data-testid="chat-breed-env-names"]').exists()).toBe(false)
-    expect(wrapper.find('[data-testid="chat-breed-env-option-1"]').text()).toContain('繁衍机A')
-    expect(wrapper.find('[data-testid="chat-breed-env-option-1"]').text()).toContain('trainer@10.0.0.1')
+    const dialog = await openBreedDialog(wrapper)
+    expect(dialog.find('[data-testid="chat-breed-env-option-1"]').text()).toContain('繁衍机A')
+    expect(dialog.find('[data-testid="chat-breed-env-option-1"]').text()).toContain('trainer@10.0.0.1')
     expect(api.put).not.toHaveBeenCalled()
   })
 
@@ -164,13 +175,14 @@ describe('ChatView 繁衍环境（草稿多选）', () => {
     }
     bindResponder(state)
     const wrapper = await mountChat(state)
+    const dialog = await openBreedDialog(wrapper)
 
-    await wrapper.find('[data-testid="chat-breed-env-option-3"] input').setValue(true)
+    await dialog.find('[data-testid="chat-breed-env-option-3"] input').setValue(true)
     await flushPromises()
     expect(bindDraftBreedEnvs).toHaveBeenCalledTimes(1)
     expect(bindDraftBreedEnvs).toHaveBeenLastCalledWith(1, [2, 3])
 
-    await wrapper.find('[data-testid="chat-breed-env-option-1"] input').setValue(true)
+    await dialog.find('[data-testid="chat-breed-env-option-1"] input').setValue(true)
     await flushPromises()
     expect(bindDraftBreedEnvs).toHaveBeenCalledTimes(2)
     // 按 envs 顺序（1,2,3）提交
@@ -190,13 +202,14 @@ describe('ChatView 繁衍环境（草稿多选）', () => {
     }
     bindResponder(state)
     const wrapper = await mountChat(state)
+    const dialog = await openBreedDialog(wrapper)
 
-    await wrapper.find('[data-testid="chat-breed-env-option-2"] input').setValue(false)
+    await dialog.find('[data-testid="chat-breed-env-option-2"] input').setValue(false)
     await flushPromises()
     expect(bindDraftBreedEnvs).toHaveBeenLastCalledWith(1, [1])
     expect(wrapper.find('[data-testid="chat-breed-env-count"]').text()).toBe('已选 1 台')
 
-    await wrapper.find('[data-testid="chat-breed-env-option-1"] input').setValue(false)
+    await dialog.find('[data-testid="chat-breed-env-option-1"] input').setValue(false)
     await flushPromises()
     expect(bindDraftBreedEnvs).toHaveBeenLastCalledWith(1, [])
     expect(ElMessage.success).toHaveBeenCalledWith('已解绑全部繁衍环境')
@@ -211,8 +224,9 @@ describe('ChatView 繁衍环境（草稿多选）', () => {
     }
     vi.mocked(bindDraftBreedEnvs).mockRejectedValue(new Error('环境不存在'))
     const wrapper = await mountChat(state)
+    const dialog = await openBreedDialog(wrapper)
 
-    const cb2 = wrapper.find('[data-testid="chat-breed-env-option-2"] input')
+    const cb2 = dialog.find('[data-testid="chat-breed-env-option-2"] input')
     await cb2.setValue(true)
     await flushPromises()
 
@@ -237,15 +251,16 @@ describe('ChatView 繁衍环境（草稿多选）', () => {
     })
     vi.mocked(bindDraftBreedEnvs).mockReturnValue(pending)
     const wrapper = await mountChat(state)
+    const dialog = await openBreedDialog(wrapper)
 
-    const cb1 = wrapper.find('[data-testid="chat-breed-env-option-1"] input')
-    const cb2 = wrapper.find('[data-testid="chat-breed-env-option-2"] input')
+    const cb1 = dialog.find('[data-testid="chat-breed-env-option-1"] input')
+    const cb2 = dialog.find('[data-testid="chat-breed-env-option-2"] input')
     await cb1.setValue(true)
     await flushPromises()
 
     expect(bindDraftBreedEnvs).toHaveBeenCalledTimes(1)
     expect(bindDraftBreedEnvs).toHaveBeenCalledWith(1, [1])
-    expect(wrapper.find('[data-testid="chat-breed-env-saving"]').exists()).toBe(true)
+    expect(dialog.text()).toContain('保存中…')
     expect(cb1.attributes('disabled')).toBeDefined()
     expect(cb2.attributes('disabled')).toBeDefined()
 
@@ -256,7 +271,7 @@ describe('ChatView 繁衍环境（草稿多选）', () => {
 
     resolveSave(draftDto({ breed_env_ids: [1] }))
     await flushPromises()
-    expect(wrapper.find('[data-testid="chat-breed-env-saving"]').exists()).toBe(false)
+    expect(dialog.text()).not.toContain('保存中…')
     expect(cb2.attributes('disabled')).toBeUndefined()
     expect(wrapper.find('[data-testid="chat-breed-env-count"]').text()).toBe('已选 1 台')
   })
@@ -271,6 +286,7 @@ describe('ChatView 繁衍环境（草稿多选）', () => {
     const empty = wrapper.find('[data-testid="chat-breed-env-empty"]')
     expect(empty.exists()).toBe(true)
     expect(empty.text()).toContain('暂无「繁衍环境」类型的运行环境')
+    expect(wrapper.find('[data-testid="chat-breed-env-edit"]').exists()).toBe(false)
     expect(wrapper.find('[data-testid="chat-breed-env-options"]').exists()).toBe(false)
   })
 
@@ -289,13 +305,19 @@ describe('ChatView 繁衍环境（草稿多选）', () => {
     vi.mocked(api.put).mockResolvedValue(
       draftDto({ env_id: 2, env: { id: 2, name: '训练机B', host: '10.0.0.2', port: 22, username: 'trainer', remote_root: '/tmp/orbit/2', reference_dir: '/data/ref' }, breed_env_ids: [3] }),
     )
-    await wrapper.find('[data-testid="chat-env-select"]').setValue('2')
+    // 通过弹窗切换运行环境
+    await wrapper.find('[data-testid="chat-env-edit"]').trigger('click')
+    await flushPromises()
+    const selDialog = wrapper.find('[data-testid="chat-env-select-dialog"]')
+    await selDialog.find('[data-testid="chat-env-select"]').setValue('2')
+    await selDialog.find('[data-testid="chat-env-select-save"]').trigger('click')
     await flushPromises()
 
     expect(api.put).toHaveBeenCalledWith('/projects/chat-drafts/1/training-env', { env_id: 2 })
     expect(wrapper.find('[data-testid="chat-breed-env-count"]').text()).toBe('已选 1 台')
-    expect((wrapper.find('[data-testid="chat-breed-env-option-3"] input').element as HTMLInputElement).checked).toBe(true)
-    expect((wrapper.find('[data-testid="chat-breed-env-option-1"] input').element as HTMLInputElement).checked).toBe(false)
+    const dialog = await openBreedDialog(wrapper)
+    expect((dialog.find('[data-testid="chat-breed-env-option-3"] input').element as HTMLInputElement).checked).toBe(true)
+    expect((dialog.find('[data-testid="chat-breed-env-option-1"] input').element as HTMLInputElement).checked).toBe(false)
     expect(wrapper.find('[data-testid="chat-breed-env-names"]').text()).toContain('繁衍机C')
   })
 })

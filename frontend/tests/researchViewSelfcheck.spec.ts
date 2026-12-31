@@ -157,7 +157,7 @@ describe('目标详情页协调者自动自检开关', () => {
 })
 
 describe('目标详情页提问超时自动继续配置', () => {
-  it('默认按 10 分钟展示，保存后调用接口并更新生效值', async () => {
+  it('默认按 10 分钟展示；页面只做展示，点击编辑后弹窗内保存并更新生效值', async () => {
     mockGet(goalDetail())
     vi.mocked(api.put).mockResolvedValue({ ...goalDetail(), ask_timeout_minutes: 25 })
     const wrapper = mount(ResearchView, { global: { stubs } })
@@ -166,14 +166,24 @@ describe('目标详情页提问超时自动继续配置', () => {
     const panel = wrapper.find('[data-testid="goal-ask-timeout-panel"]')
     expect(panel.exists()).toBe(true)
     expect(panel.find('[data-testid="goal-ask-timeout-effective"]').text()).toBe('10 分钟')
-    expect(panel.find('[data-testid="goal-ask-timeout-preview-text"]').text()).toContain('等待约 10 分钟')
-    const input = panel.find('[data-testid="goal-ask-timeout-input"]')
+    // 页面内不再直接放输入框与保存按钮
+    expect(panel.find('input').exists()).toBe(false)
+    expect(panel.find('[data-testid="goal-ask-timeout-save"]').exists()).toBe(false)
+
+    await panel.find('[data-testid="goal-ask-timeout-edit"]').trigger('click')
+    await flushPromises()
+    const dialog = wrapper.find('[data-testid="goal-ask-timeout-dialog"]')
+    expect(dialog.exists()).toBe(true)
+    expect(dialog.find('[data-testid="goal-ask-timeout-preview-text"]').text()).toContain('等待约 10 分钟')
+    const input = dialog.find('[data-testid="goal-ask-timeout-input"]')
     expect((input.element as HTMLInputElement).value).toBe('10')
 
     await input.setValue('25')
-    await panel.find('[data-testid="goal-ask-timeout-save"]').trigger('click')
+    await dialog.find('[data-testid="goal-ask-timeout-save"]').trigger('click')
     await flushPromises()
     expect(api.put).toHaveBeenCalledWith('/goals/4/ask-timeout', { minutes: 25 })
+    // 保存成功后弹窗关闭，面板显示新的生效值
+    expect(wrapper.find('[data-testid="goal-ask-timeout-dialog"]').exists()).toBe(false)
     expect(panel.find('[data-testid="goal-ask-timeout-effective"]').text()).toBe('25 分钟')
     wrapper.unmount()
   })
@@ -185,19 +195,41 @@ describe('目标详情页提问超时自动继续配置', () => {
     await flushPromises()
 
     const panel = wrapper.find('[data-testid="goal-ask-timeout-panel"]')
-    const input = panel.find('[data-testid="goal-ask-timeout-input"]')
+    await panel.find('[data-testid="goal-ask-timeout-edit"]').trigger('click')
+    await flushPromises()
+    const dialog = wrapper.find('[data-testid="goal-ask-timeout-dialog"]')
+    const input = dialog.find('[data-testid="goal-ask-timeout-input"]')
+
     await input.setValue('99999')
-    await panel.find('[data-testid="goal-ask-timeout-save"]').trigger('click')
+    await dialog.find('[data-testid="goal-ask-timeout-save"]').trigger('click')
     await flushPromises()
     expect(api.put).not.toHaveBeenCalled()
-    expect(panel.find('[data-testid="goal-ask-timeout-error"]').text()).toContain('0–1440')
+    // 校验失败时弹窗保持打开并展示错误
+    expect(wrapper.find('[data-testid="goal-ask-timeout-dialog"]').exists()).toBe(true)
+    expect(dialog.find('[data-testid="goal-ask-timeout-error"]').text()).toContain('0–1440')
 
     await input.setValue('0')
-    await panel.find('[data-testid="goal-ask-timeout-save"]').trigger('click')
+    await dialog.find('[data-testid="goal-ask-timeout-save"]').trigger('click')
     await flushPromises()
     expect(api.put).toHaveBeenCalledWith('/goals/4/ask-timeout', { minutes: 0 })
+    expect(wrapper.find('[data-testid="goal-ask-timeout-dialog"]').exists()).toBe(false)
     expect(panel.find('[data-testid="goal-ask-timeout-effective"]').text()).toBe('已关闭')
-    expect(panel.find('[data-testid="goal-ask-timeout-preview-disabled"]').exists()).toBe(true)
+    wrapper.unmount()
+  })
+
+  it('取消编辑不调用保存接口', async () => {
+    mockGet(goalDetail())
+    const wrapper = mount(ResearchView, { global: { stubs } })
+    await flushPromises()
+    await wrapper.find('[data-testid="goal-ask-timeout-edit"]').trigger('click')
+    await flushPromises()
+    const dialog = wrapper.find('[data-testid="goal-ask-timeout-dialog"]')
+    await dialog.find('[data-testid="goal-ask-timeout-input"]').setValue('30')
+    await dialog.find('[data-testid="goal-ask-timeout-cancel"]').trigger('click')
+    await flushPromises()
+    expect(api.put).not.toHaveBeenCalled()
+    expect(wrapper.find('[data-testid="goal-ask-timeout-dialog"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="goal-ask-timeout-effective"]').text()).toBe('10 分钟')
     wrapper.unmount()
   })
 })

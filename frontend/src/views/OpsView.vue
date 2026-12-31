@@ -320,7 +320,53 @@
         </div>
         <p v-if="searchConfig?.message" class="muted" data-testid="ops-search-message">{{ searchConfig.message }}</p>
 
-        <h3 class="ops-h3">搜索引擎配置</h3>
+        <div class="row" style="margin-top: 12px">
+          <button type="button" class="primary" data-testid="ops-search-config-edit" @click="openSearchConfigDialog">配置网络搜索</button>
+        </div>
+      </section>
+
+
+      <section class="panel" data-testid="ops-intranet-sites">
+        <div class="between">
+          <h2 style="margin: 0">内网站点（只读）</h2>
+          <button class="small" data-testid="ops-intranet-refresh" :disabled="opsSitesLoading" @click="loadOpsIntranetSites">刷新</button>
+        </div>
+        <p class="muted" data-testid="ops-intranet-note">
+          内网站点与鉴权由每个用户在个人 Agent 设置中自行配置，运维仅查看；此处不显示任何凭据。
+        </p>
+        <p v-if="opsSitesError" class="failure-box" role="alert" data-testid="ops-intranet-error">{{ opsSitesError }}</p>
+        <p v-if="opsSitesLoading && !opsSites.length" class="empty" data-testid="ops-intranet-loading">加载中…</p>
+        <p v-else-if="!opsSitesError && !opsSites.length" class="empty" data-testid="ops-intranet-empty">暂无用户配置的内网站点</p>
+        <div v-else-if="opsSites.length" class="scroll" style="margin-top: 8px">
+          <table data-testid="ops-intranet-table">
+            <thead>
+              <tr><th>名称</th><th>Base URL</th><th>类型</th><th>鉴权方式</th><th>所属用户</th><th>状态</th><th>创建时间</th></tr>
+            </thead>
+            <tbody>
+              <tr v-for="s in opsSites" :key="s.id" data-testid="ops-intranet-row">
+                <td :data-testid="'ops-intranet-name-' + s.id">{{ s.name }}</td>
+                <td class="ops-nowrap" :data-testid="'ops-intranet-url-' + s.id">{{ s.base_url }}</td>
+                <td><span class="tag" :data-testid="'ops-intranet-kind-' + s.id">{{ opsSiteKindLabel(s.kind) }}</span></td>
+                <td :data-testid="'ops-intranet-auth-' + s.id">{{ opsSiteAuthSummary(s) }}</td>
+                <td :data-testid="'ops-intranet-owner-' + s.id">{{ opsSiteOwner(s) }}</td>
+                <td><span class="tag" :class="s.enabled === false ? 'gray' : 'run'" :data-testid="'ops-intranet-status-' + s.id">{{ s.enabled === false ? '停用' : '启用' }}</span></td>
+                <td class="ops-nowrap">{{ s.created_at || '—' }}</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+    </template>
+
+    <el-dialog
+      v-model="searchConfigOpen"
+      title="配置网络搜索"
+      width="min(680px, 96vw)"
+      data-testid="ops-search-config-dialog"
+    >
+      <p class="muted" style="margin-top: 0">
+        系统级搜索配置保存后立即生效、优先于环境变量；个人账号 / 内网 Wiki 凭据在「Agent 设置 → 内网站点」由每个用户自行配置。
+      </p>
         <form autocomplete="off" novalidate data-testid="ops-search-form" @submit.prevent="saveSearchConfig">
           <div class="form-grid">
             <label>
@@ -396,39 +442,7 @@
             </ol>
           </div>
         </form>
-      </section>
-
-      <section class="panel" data-testid="ops-intranet-sites">
-        <div class="between">
-          <h2 style="margin: 0">内网站点（只读）</h2>
-          <button class="small" data-testid="ops-intranet-refresh" :disabled="opsSitesLoading" @click="loadOpsIntranetSites">刷新</button>
-        </div>
-        <p class="muted" data-testid="ops-intranet-note">
-          内网站点与鉴权由每个用户在个人 Agent 设置中自行配置，运维仅查看；此处不显示任何凭据。
-        </p>
-        <p v-if="opsSitesError" class="failure-box" role="alert" data-testid="ops-intranet-error">{{ opsSitesError }}</p>
-        <p v-if="opsSitesLoading && !opsSites.length" class="empty" data-testid="ops-intranet-loading">加载中…</p>
-        <p v-else-if="!opsSitesError && !opsSites.length" class="empty" data-testid="ops-intranet-empty">暂无用户配置的内网站点</p>
-        <div v-else-if="opsSites.length" class="scroll" style="margin-top: 8px">
-          <table data-testid="ops-intranet-table">
-            <thead>
-              <tr><th>名称</th><th>Base URL</th><th>类型</th><th>鉴权方式</th><th>所属用户</th><th>状态</th><th>创建时间</th></tr>
-            </thead>
-            <tbody>
-              <tr v-for="s in opsSites" :key="s.id" data-testid="ops-intranet-row">
-                <td :data-testid="'ops-intranet-name-' + s.id">{{ s.name }}</td>
-                <td class="ops-nowrap" :data-testid="'ops-intranet-url-' + s.id">{{ s.base_url }}</td>
-                <td><span class="tag" :data-testid="'ops-intranet-kind-' + s.id">{{ opsSiteKindLabel(s.kind) }}</span></td>
-                <td :data-testid="'ops-intranet-auth-' + s.id">{{ opsSiteAuthSummary(s) }}</td>
-                <td :data-testid="'ops-intranet-owner-' + s.id">{{ opsSiteOwner(s) }}</td>
-                <td><span class="tag" :class="s.enabled === false ? 'gray' : 'run'" :data-testid="'ops-intranet-status-' + s.id">{{ s.enabled === false ? '停用' : '启用' }}</span></td>
-                <td class="ops-nowrap">{{ s.created_at || '—' }}</td>
-              </tr>
-            </tbody>
-          </table>
-        </div>
-      </section>
-    </template>
+    </el-dialog>
 
     <!-- 用量与成本 -->
     <template v-if="tab === 'usage'">
@@ -1170,6 +1184,16 @@ const searchResetting = ref(false)
 const searchTesting = ref(false)
 const searchFormError = ref('')
 const searchTestResult = ref<SearchConfigTestResult | null>(null)
+const searchConfigOpen = ref(false)
+
+/** 打开网络搜索配置弹窗：以当前生效配置回填表单 */
+function openSearchConfigDialog() {
+  const cfg = searchConfig.value
+  if (cfg) applySearchForm(cfg)
+  searchFormError.value = ''
+  searchTestResult.value = null
+  searchConfigOpen.value = true
+}
 const searchForm = reactive({
   provider: '',
   base_url: '',
@@ -1265,7 +1289,7 @@ async function loadSearchConfig() {
     if (seq !== searchSeq) return
     const cfg = normalizeSearchConfig(res)
     searchConfig.value = cfg
-    if (cfg) applySearchForm(cfg)
+    if (cfg && !searchConfigOpen.value) applySearchForm(cfg)
   } catch (e) {
     if (seq !== searchSeq) return
     searchError.value = friendlyError(e)
@@ -1352,6 +1376,7 @@ async function saveSearchConfig() {
       searchConfig.value = cfg
       applySearchForm(cfg)
     }
+    searchConfigOpen.value = false
     ElMessage.success('网络搜索配置已保存')
     // 保存后刷新状态与内网站点列表
     await Promise.all([loadSearchConfig(), loadOpsIntranetSites()])

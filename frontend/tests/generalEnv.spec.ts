@@ -545,6 +545,12 @@ async function mountChat(state: ChatState) {
   return wrapper
 }
 
+async function openGeneralDialog(wrapper: any) {
+  await wrapper.find('[data-testid="chat-general-env-edit"]').trigger('click')
+  await flushPromises()
+  return wrapper.find('[data-testid="chat-env-multi-dialog"]')
+}
+
 function chatBindResponder(state: ChatState) {
   vi.mocked(bindDraftGeneralEnvs).mockImplementation(async (_draftId: number, ids: number[]) => {
     const next = draftDto({
@@ -589,21 +595,22 @@ describe('ChatView 通用环境（草稿多选）', () => {
     expect(names).toContain('通用机A')
     expect(names).toContain('通用机C')
 
-    expect(wrapper.find('[data-testid="chat-general-env-option-1"]').exists()).toBe(true)
-    expect(wrapper.find('[data-testid="chat-general-env-option-3"]').exists()).toBe(true)
-    expect(wrapper.find('[data-testid="chat-general-env-option-2"]').exists()).toBe(false)
-    expect(wrapper.find('[data-testid="chat-general-env-option-4"]').exists()).toBe(false)
-    expect(wrapper.find('[data-testid="chat-general-env-option-1"]').text()).toContain('通用机A')
-    expect(wrapper.find('[data-testid="chat-general-env-option-1"]').text()).toContain('worker@10.0.0.1')
+    // 页面只展示，不直接放复选框
+    expect(wrapper.find('[data-testid="chat-general-env-option-1"]').exists()).toBe(false)
+    const dialog = await openGeneralDialog(wrapper)
+    expect(dialog.find('[data-testid="chat-general-env-option-1"]').exists()).toBe(true)
+    expect(dialog.find('[data-testid="chat-general-env-option-3"]').exists()).toBe(true)
+    expect(dialog.find('[data-testid="chat-general-env-option-2"]').exists()).toBe(false)
+    expect(dialog.find('[data-testid="chat-general-env-option-4"]').exists()).toBe(false)
+    expect(dialog.find('[data-testid="chat-general-env-option-1"]').text()).toContain('通用机A')
+    expect(dialog.find('[data-testid="chat-general-env-option-1"]').text()).toContain('worker@10.0.0.1')
 
-    const cb = (id: number) => wrapper.find(`[data-testid="chat-general-env-option-${id}"] input`).element as HTMLInputElement
+    const cb = (id: number) => dialog.find(`[data-testid="chat-general-env-option-${id}"] input`).element as HTMLInputElement
     expect(cb(1).checked).toBe(true)
     expect(cb(3).checked).toBe(true)
     expect(api.put).not.toHaveBeenCalled()
-
-    // 繁衍环境区域不受影响
-    expect(wrapper.find('[data-testid="chat-breed-env-option-2"]').exists()).toBe(true)
-    expect(wrapper.find('[data-testid="chat-breed-env-option-1"]').exists()).toBe(false)
+    // 繁衍环境编辑按钮存在，弹窗内只列繁衍环境
+    expect(wrapper.find('[data-testid="chat-breed-env-edit"]').exists()).toBe(true)
   })
 
   it('未绑定时显示未绑定且不显示名称', async () => {
@@ -615,7 +622,8 @@ describe('ChatView 通用环境（草稿多选）', () => {
 
     expect(wrapper.find('[data-testid="chat-general-env-count"]').text()).toBe('未绑定')
     expect(wrapper.find('[data-testid="chat-general-env-names"]').exists()).toBe(false)
-    expect((wrapper.find('[data-testid="chat-general-env-option-1"] input').element as HTMLInputElement).checked).toBe(false)
+    const dialog = await openGeneralDialog(wrapper)
+    expect((dialog.find('[data-testid="chat-general-env-option-1"] input').element as HTMLInputElement).checked).toBe(false)
     expect(api.put).not.toHaveBeenCalled()
   })
 
@@ -630,13 +638,14 @@ describe('ChatView 通用环境（草稿多选）', () => {
     }
     chatBindResponder(state)
     const wrapper = await mountChat(state)
+    const dialog = await openGeneralDialog(wrapper)
 
-    await wrapper.find('[data-testid="chat-general-env-option-3"] input').setValue(true)
+    await dialog.find('[data-testid="chat-general-env-option-3"] input').setValue(true)
     await flushPromises()
     expect(bindDraftGeneralEnvs).toHaveBeenCalledTimes(1)
     expect(bindDraftGeneralEnvs).toHaveBeenLastCalledWith(1, [2, 3])
 
-    await wrapper.find('[data-testid="chat-general-env-option-1"] input').setValue(true)
+    await dialog.find('[data-testid="chat-general-env-option-1"] input').setValue(true)
     await flushPromises()
     expect(bindDraftGeneralEnvs).toHaveBeenCalledTimes(2)
     expect(bindDraftGeneralEnvs).toHaveBeenLastCalledWith(1, [1, 2, 3])
@@ -659,13 +668,14 @@ describe('ChatView 通用环境（草稿多选）', () => {
     }
     chatBindResponder(state)
     const wrapper = await mountChat(state)
+    const dialog = await openGeneralDialog(wrapper)
 
-    await wrapper.find('[data-testid="chat-general-env-option-2"] input').setValue(false)
+    await dialog.find('[data-testid="chat-general-env-option-2"] input').setValue(false)
     await flushPromises()
     expect(bindDraftGeneralEnvs).toHaveBeenLastCalledWith(1, [1])
     expect(wrapper.find('[data-testid="chat-general-env-count"]').text()).toBe('已选 1 台')
 
-    await wrapper.find('[data-testid="chat-general-env-option-1"] input').setValue(false)
+    await dialog.find('[data-testid="chat-general-env-option-1"] input').setValue(false)
     await flushPromises()
     expect(bindDraftGeneralEnvs).toHaveBeenLastCalledWith(1, [])
     expect(ElMessage.success).toHaveBeenCalledWith('已解绑全部通用环境')
@@ -680,8 +690,9 @@ describe('ChatView 通用环境（草稿多选）', () => {
     }
     vi.mocked(bindDraftGeneralEnvs).mockRejectedValue(new Error('环境不存在'))
     const wrapper = await mountChat(state)
+    const dialog = await openGeneralDialog(wrapper)
 
-    const cb2 = wrapper.find('[data-testid="chat-general-env-option-2"] input')
+    const cb2 = dialog.find('[data-testid="chat-general-env-option-2"] input')
     await cb2.setValue(true)
     await flushPromises()
 
@@ -706,15 +717,16 @@ describe('ChatView 通用环境（草稿多选）', () => {
     })
     vi.mocked(bindDraftGeneralEnvs).mockReturnValue(pending)
     const wrapper = await mountChat(state)
+    const dialog = await openGeneralDialog(wrapper)
 
-    const cb1 = wrapper.find('[data-testid="chat-general-env-option-1"] input')
-    const cb2 = wrapper.find('[data-testid="chat-general-env-option-2"] input')
+    const cb1 = dialog.find('[data-testid="chat-general-env-option-1"] input')
+    const cb2 = dialog.find('[data-testid="chat-general-env-option-2"] input')
     await cb1.setValue(true)
     await flushPromises()
 
     expect(bindDraftGeneralEnvs).toHaveBeenCalledTimes(1)
     expect(bindDraftGeneralEnvs).toHaveBeenCalledWith(1, [1])
-    expect(wrapper.find('[data-testid="chat-general-env-saving"]').exists()).toBe(true)
+    expect(dialog.text()).toContain('保存中…')
     expect(cb1.attributes('disabled')).toBeDefined()
     expect(cb2.attributes('disabled')).toBeDefined()
 
@@ -724,7 +736,7 @@ describe('ChatView 通用环境（草稿多选）', () => {
 
     resolveSave(draftDto({ general_env_ids: [1] }))
     await flushPromises()
-    expect(wrapper.find('[data-testid="chat-general-env-saving"]').exists()).toBe(false)
+    expect(dialog.text()).not.toContain('保存中…')
     expect(cb2.attributes('disabled')).toBeUndefined()
     expect(wrapper.find('[data-testid="chat-general-env-count"]').text()).toBe('已选 1 台')
   })
@@ -739,6 +751,7 @@ describe('ChatView 通用环境（草稿多选）', () => {
     const empty = wrapper.find('[data-testid="chat-general-env-empty"]')
     expect(empty.exists()).toBe(true)
     expect(empty.text()).toContain('暂无「通用环境」类型的运行环境')
+    expect(wrapper.find('[data-testid="chat-general-env-edit"]').exists()).toBe(false)
     expect(wrapper.find('[data-testid="chat-general-env-options"]').exists()).toBe(false)
   })
 })

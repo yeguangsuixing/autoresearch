@@ -577,21 +577,16 @@
                 >＋ 新建运行环境</button>
               </span>
             </div>
-            <div class="env-picker">
-              <label for="chat-env-select">切换</label>
-              <select
-                id="chat-env-select"
-                data-testid="chat-env-select"
-                :value="envSelectValue(draft.env_id)"
-                :disabled="envSaving || pageLocked"
-                @change="onEnvSelectChange('training', $event)"
-              >
-                <option value="">模拟模式（不绑定运行环境）</option>
-                <option v-for="e in trainingEnvOptions" :key="e.id" :value="String(e.id)">{{ envOptionLabel(e) }}</option>
-              </select>
-              <small v-if="envSaving" class="env-picker-hint" data-testid="chat-env-saving">保存中…</small>
+            <div class="row" style="margin-top: 6px">
+              <button
+                type="button"
+                class="small"
+                data-testid="chat-env-edit"
+                :disabled="pageLocked"
+                @click="openEnvSelectDialog('training')"
+              >切换运行环境</button>
+              <small v-if="envsError" class="env-picker-error" data-testid="chat-env-load-error">{{ envsError }}</small>
             </div>
-            <small v-if="envsError" class="env-picker-error" data-testid="chat-env-load-error">{{ envsError }}</small>
             <template v-if="draftHasEnv">
               <template v-if="draft.env">
                 <div class="profile-item-title">
@@ -624,19 +619,14 @@
                 >＋ 新建</button>
               </span>
             </div>
-            <div class="env-picker">
-              <label for="chat-test-env-select">切换</label>
-              <select
-                id="chat-test-env-select"
-                data-testid="chat-test-env-select"
-                :value="envSelectValue(draft.test_env_id)"
-                :disabled="testEnvSaving || pageLocked"
-                @change="onEnvSelectChange('test', $event)"
-              >
-                <option value="">与运行环境相同</option>
-                <option v-for="e in testEnvOptions" :key="e.id" :value="String(e.id)">{{ envOptionLabel(e) }}</option>
-              </select>
-              <small v-if="testEnvSaving" class="env-picker-hint" data-testid="chat-test-env-saving">保存中…</small>
+            <div class="row" style="margin-top: 6px">
+              <button
+                type="button"
+                class="small"
+                data-testid="chat-test-env-edit"
+                :disabled="pageLocked"
+                @click="openEnvSelectDialog('test')"
+              >切换测试环境</button>
             </div>
             <template v-if="draft.test_env">
               <div class="profile-item-title">
@@ -704,22 +694,11 @@
             </div>
             <small class="profile-note" style="display: block">可绑定多台繁衍环境并行执行数据繁衍任务，不绑定不影响训练与测试环境。</small>
             <div v-if="!breedingEnvOptions.length && !envsError" class="profile-note" data-testid="chat-breed-env-empty">暂无「繁衍环境」类型的运行环境，请先在环境管理页新建繁衍环境。</div>
-            <div v-else-if="breedingEnvOptions.length" class="breed-env-options" data-testid="chat-breed-env-options">
-              <label v-for="e in breedingEnvOptions" :key="e.id" class="breed-env-option" :data-testid="'chat-breed-env-option-' + e.id">
-                <input
-                  type="checkbox"
-                  :checked="draftBreedEnvIds.includes(e.id)"
-                  :disabled="breedEnvSaving || pageLocked"
-                  @change="onBreedEnvToggle(e.id, $event)"
-                />
-                <span>
-                  <b>{{ e.name }}</b>
-                  <small class="muted">{{ e.username }}@{{ e.host }}</small>
-                </span>
-              </label>
-            </div>
             <div v-if="draftBreedEnvIds.length" class="profile-note" data-testid="chat-breed-env-names">
               已绑定：{{ draftBreedEnvNames.join('、') }}
+            </div>
+            <div v-if="breedingEnvOptions.length" class="row" style="margin-top: 6px">
+              <button type="button" class="small" data-testid="chat-breed-env-edit" :disabled="pageLocked" @click="openEnvMultiDialog('breeding')">编辑繁衍环境</button>
             </div>
           </div>
           <div class="profile-sec" data-testid="chat-general-env-line">
@@ -732,22 +711,11 @@
             </div>
             <small class="profile-note" style="display: block">可绑定多台通用环境；协调者可通过 read_project_config 查看，并在通用环境上使用文件工具（可读写）与 run_bash。</small>
             <div v-if="!generalEnvOptions.length && !envsError" class="profile-note" data-testid="chat-general-env-empty">暂无「通用环境」类型的运行环境，请先在环境管理页新建通用环境。</div>
-            <div v-else-if="generalEnvOptions.length" class="breed-env-options" data-testid="chat-general-env-options">
-              <label v-for="e in generalEnvOptions" :key="e.id" class="breed-env-option" :data-testid="'chat-general-env-option-' + e.id">
-                <input
-                  type="checkbox"
-                  :checked="draftGeneralEnvIds.includes(e.id)"
-                  :disabled="generalEnvSaving || pageLocked"
-                  @change="onGeneralEnvToggle(e.id, $event)"
-                />
-                <span>
-                  <b>{{ e.name }}</b>
-                  <small class="muted">{{ e.username }}@{{ e.host }}</small>
-                </span>
-              </label>
-            </div>
             <div v-if="draftGeneralEnvIds.length" class="profile-note" data-testid="chat-general-env-names">
               已绑定：{{ draftGeneralEnvNames.join('、') }}
+            </div>
+            <div v-if="generalEnvOptions.length" class="row" style="margin-top: 6px">
+              <button type="button" class="small" data-testid="chat-general-env-edit" :disabled="pageLocked" @click="openEnvMultiDialog('general')">编辑通用环境</button>
             </div>
           </div>
           <div class="profile-sec" data-testid="chat-tests-section">
@@ -874,6 +842,66 @@
           <button type="button" class="small" data-testid="chat-question-submit" :disabled="sending || !allAnswered || pageLocked" @click="answerQuestion()">提交回答</button>
         </div>
       </template>
+    </el-dialog>
+
+    <!-- 切换运行环境 / 测试环境 -->
+    <el-dialog
+      v-model="envSelectOpen"
+      :title="envSelectKind === 'test' ? '选择测试环境' : '选择运行环境'"
+      width="min(520px, 96vw)"
+      data-testid="chat-env-select-dialog"
+    >
+      <form @submit.prevent="submitEnvSelectDialog">
+        <label style="display: block">
+          {{ envSelectKind === 'test' ? '测试环境' : '运行环境' }}
+          <select v-model="envSelectDraft" class="env-select-dialog-select" data-testid="chat-env-select" style="margin-top: 6px; width: 100%">
+            <option value="">{{ envSelectKind === 'test' ? '与运行环境相同' : '模拟模式（不绑定运行环境）' }}</option>
+            <option v-for="e in envSelectOptions" :key="e.id" :value="String(e.id)">{{ envOptionLabel(e) }}</option>
+          </select>
+        </label>
+        <p class="muted" style="margin: 8px 0 0">
+          {{ envSelectKind === 'test' ? '不选则测试环境与运行环境相同。' : '不选则使用模拟模式（不绑定运行环境）。' }}
+        </p>
+        <div class="row" style="justify-content: flex-end; margin-top: 12px">
+          <button type="button" class="small" data-testid="chat-env-select-cancel" :disabled="envSaving || testEnvSaving" @click="envSelectOpen = false">取消</button>
+          <button
+            type="button"
+            class="small primary"
+            data-testid="chat-env-select-save"
+            :disabled="envSaving || testEnvSaving || envSelectDraft === envSelectCurrentValue"
+            @click="submitEnvSelectDialog"
+          >{{ (envSelectKind === 'test' ? testEnvSaving : envSaving) ? '保存中…' : '保存' }}</button>
+        </div>
+      </form>
+    </el-dialog>
+
+    <!-- 多选繁衍 / 通用环境 -->
+    <el-dialog
+      v-model="envMultiOpen"
+      :title="envMultiKind === 'general' ? '编辑通用环境' : '编辑繁衍环境'"
+      width="min(520px, 96vw)"
+      data-testid="chat-env-multi-dialog"
+    >
+      <p class="muted" style="margin-top: 0">{{ envMultiKind === 'general' ? '可绑定多台通用环境；协调者可通过 read_project_config 查看，并在通用环境上使用文件工具（可读写）与 run_bash。' : '可绑定多台繁衍环境并行执行数据繁衍任务，不绑定不影响训练与测试环境。' }}</p>
+      <div v-if="envMultiOptions.length" class="breed-env-options" :data-testid="envMultiKind === 'general' ? 'chat-general-env-options' : 'chat-breed-env-options'">
+        <label v-for="e in envMultiOptions" :key="e.id" class="breed-env-option" :data-testid="(envMultiKind === 'general' ? 'chat-general-env-option-' : 'chat-breed-env-option-') + e.id">
+          <input
+            type="checkbox"
+            :checked="envMultiDraft.includes(e.id)"
+            :disabled="envMultiSaving || pageLocked"
+            @change="onEnvMultiToggle(e.id, $event)"
+          />
+          <span>
+            <b>{{ e.name }}</b>
+            <small class="muted">{{ e.username }}@{{ e.host }}</small>
+          </span>
+        </label>
+      </div>
+      <p v-else class="muted">{{ envMultiKind === 'general' ? '暂无「通用环境」类型的运行环境，请先在环境管理页新建通用环境。' : '暂无「繁衍环境」类型的运行环境，请先在环境管理页新建繁衍环境。' }}</p>
+      <p v-if="envMultiSaving" class="muted" style="margin-top: 8px">保存中…</p>
+      <div class="row" style="justify-content: flex-end; margin-top: 12px">
+        <button type="button" class="small" data-testid="chat-env-multi-close" :disabled="envMultiSaving" @click="envMultiOpen = false">完成</button>
+      </div>
     </el-dialog>
 
     <!-- 删除草稿确认 -->
@@ -1452,6 +1480,82 @@ const testEnvSaving = ref(false)
 const envDialogOpen = ref(false)
 const envDialogRole = ref<'training' | 'test'>('training')
 const envBindPending = ref(false)
+/** 切换运行环境 / 测试环境弹窗 */
+const envSelectOpen = ref(false)
+const envSelectKind = ref<'training' | 'test'>('training')
+const envSelectDraft = ref('')
+const envSelectOptions = computed(() => (envSelectKind.value === 'test' ? testEnvOptions.value : trainingEnvOptions.value))
+const envSelectCurrentValue = computed(() => envSelectValue(envSelectKind.value === 'test' ? draft.value?.test_env_id : draft.value?.env_id))
+
+function openEnvSelectDialog(kind: 'training' | 'test') {
+  if (pageLocked.value) return
+  envSelectKind.value = kind
+  const cur = kind === 'test' ? draft.value?.test_env_id : draft.value?.env_id
+  envSelectDraft.value = envSelectValue(cur)
+  envSelectOpen.value = true
+}
+
+async function submitEnvSelectDialog() {
+  const kind = envSelectKind.value
+  const next = envSelectDraft.value
+  const prev = envSelectCurrentValue.value
+  if (next === prev) return
+  const current = draft.value
+  if (!current) return
+  const savingRef = kind === 'training' ? envSaving : testEnvSaving
+  if (savingRef.value) return
+  const draftId = current.id
+  const prevId = (kind === 'training' ? current.env_id : current.test_env_id) ?? null
+  savingRef.value = true
+  try {
+    const path = kind === 'training' ? 'training-env' : 'test-env'
+    const res = await api.put(`/projects/chat-drafts/${draftId}/${path}`, { env_id: parseEnvSelectValue(next) })
+    if (!draft.value || draft.value.id !== draftId) return
+    if (
+      res &&
+      typeof res === 'object' &&
+      res.id === draftId &&
+      Array.isArray(res.messages) &&
+      Array.isArray(res.values) &&
+      'env_id' in res
+    ) {
+      const prevContext = draft.value.context
+      draft.value = res
+      if (!draft.value.context && prevContext) draft.value.context = prevContext
+    } else {
+      await load()
+    }
+    envSelectOpen.value = false
+    if (kind === 'training') {
+      ElMessage.success(parseEnvSelectValue(next) === null ? '已解绑运行环境，回到模拟模式' : '运行环境已更新')
+    } else {
+      ElMessage.success(parseEnvSelectValue(next) === null ? '测试环境已改为与运行环境相同' : '测试环境已更新')
+    }
+  } catch (e) {
+    ElMessage.error(errText(e))
+  } finally {
+    savingRef.value = false
+  }
+}
+
+/** 多选繁衍环境 / 通用环境弹窗 */
+const envMultiOpen = ref(false)
+const envMultiKind = ref<'breeding' | 'general'>('breeding')
+const envMultiOptions = computed(() => (envMultiKind.value === 'general' ? generalEnvOptions.value : breedingEnvOptions.value))
+const envMultiDraft = computed<number[]>(() => (envMultiKind.value === 'general' ? draftGeneralEnvIds.value : draftBreedEnvIds.value))
+const envMultiSaving = computed(() => (envMultiKind.value === 'general' ? generalEnvSaving.value : breedEnvSaving.value))
+
+function openEnvMultiDialog(kind: 'breeding' | 'general') {
+  if (pageLocked.value) return
+  envMultiKind.value = kind
+  envMultiOpen.value = true
+}
+
+/** 弹窗内勾选：复用原有乐观更新 + 回滚逻辑（事件来自复选框） */
+function onEnvMultiToggle(id: number, event: Event) {
+  if (envMultiKind.value === 'general') void onGeneralEnvToggle(id, event)
+  else void onBreedEnvToggle(id, event)
+}
 // 进入提交中状态时收起所有可修改草稿的弹窗，避免弹窗内控件仍可操作
 watch(pageLocked, (locked) => {
   if (!locked) return

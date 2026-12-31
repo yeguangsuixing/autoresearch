@@ -22,15 +22,9 @@
           </tbody>
         </table>
       </div>
-      <hr />
-      <h3>新建企业与管理员</h3>
-      <div class="form-grid">
-        <label>企业名称<input v-model.trim="firmForm.name" data-testid="firm-name" placeholder="例如 未来声学" /></label>
-        <label>管理员姓名<input v-model.trim="firmForm.admin_name" data-testid="firm-admin-name" placeholder="例如 王五" /></label>
-        <label>管理员邮箱<input v-model.trim="firmForm.admin_email" data-testid="firm-admin-email" placeholder="admin@example.com" /></label>
-        <label>初始密码<input v-model.trim="firmForm.password" placeholder="默认 orbit123" /></label>
+      <div class="row" style="margin-top: 12px">
+        <button class="small primary" data-testid="open-create-firm" @click="openFirmDialog">＋ 新建企业与管理员</button>
       </div>
-      <button class="small" data-testid="create-firm" @click="createFirm">创建企业和管理员</button>
     </section>
 
     <section class="panel">
@@ -47,17 +41,15 @@
               <td>{{ u.email }}</td>
               <td>{{ u.firm_name }}</td>
               <td>
-                <select
+                <span :data-testid="'user-role-text-' + u.id">{{ roleText(u.role) }}</span>
+                <button
                   v-if="canChangeRole(u)"
-                  :value="u.role"
-                  class="small"
-                  :data-testid="'user-role-' + u.id"
-                  @change="changeRole(u, $event)"
-                >
-                  <option value="member">成员</option>
-                  <option value="firm_admin">企业管理员</option>
-                </select>
-                <template v-else>{{ roleText(u.role) }}</template>
+                  type="button"
+                  class="link small"
+                  style="margin-left: 6px"
+                  :data-testid="'user-role-edit-' + u.id"
+                  @click="openRoleDialog(u)"
+                >改角色</button>
               </td>
               <td><span class="tag" :class="u.is_active ? 'run' : 'gray'">{{ u.is_active ? '正常' : '停用' }}</span></td>
               <td>
@@ -78,29 +70,71 @@
           </tbody>
         </table>
       </div>
-      <hr />
-      <h3>{{ auth.user?.is_platform_admin ? '新建用户' : '邀请企业成员' }}</h3>
-      <div class="form-grid">
-        <label>姓名<input v-model.trim="userForm.name" data-testid="user-name" placeholder="例如 新成员" /></label>
-        <label>邮箱<input v-model.trim="userForm.email" data-testid="user-email" placeholder="member@example.com" /></label>
-        <label v-if="auth.user?.is_platform_admin">
-          所属企业
-          <select v-model.number="userForm.firm_id" data-testid="user-firm">
-            <option :value="undefined">请选择</option>
-            <option v-for="f in firms" :key="f.id" :value="f.id">{{ f.name }}</option>
-          </select>
-        </label>
-        <label v-if="auth.user?.is_platform_admin">
-          角色
-          <select v-model="userForm.role" data-testid="user-role">
-            <option value="member">成员</option>
-            <option value="firm_admin">企业管理员</option>
-          </select>
-        </label>
-        <label>初始密码<input v-model.trim="userForm.password" placeholder="默认 orbit123" /></label>
+      <div class="row" style="margin-top: 12px">
+        <button class="small primary" data-testid="open-create-user" @click="openUserDialog">{{ auth.user?.is_platform_admin ? '＋ 新建用户' : '＋ 邀请企业成员' }}</button>
       </div>
-      <button class="small" data-testid="create-user" @click="createUser">{{ auth.user?.is_platform_admin ? '创建用户' : '新增成员' }}</button>
     </section>
+
+    <el-dialog v-model="firmOpen" title="新建企业与管理员" width="min(520px, 96vw)" data-testid="firm-create-dialog">
+      <form @submit.prevent="createFirm">
+        <div class="form-grid">
+          <label>企业名称<input v-model.trim="firmForm.name" data-testid="firm-name" placeholder="例如 未来声学" /></label>
+          <label>管理员姓名<input v-model.trim="firmForm.admin_name" data-testid="firm-admin-name" placeholder="例如 王五" /></label>
+          <label>管理员邮箱<input v-model.trim="firmForm.admin_email" data-testid="firm-admin-email" placeholder="admin@example.com" /></label>
+          <label>初始密码<input v-model.trim="firmForm.password" placeholder="默认 orbit123" /></label>
+        </div>
+        <p v-if="firmError" class="failure-box" role="alert" data-testid="firm-create-error">{{ firmError }}</p>
+        <div class="row" style="justify-content: flex-end; margin-top: 12px">
+          <button type="button" class="small" data-testid="firm-create-cancel" @click="firmOpen = false">取消</button>
+          <button type="submit" class="small primary" data-testid="create-firm">创建企业和管理员</button>
+        </div>
+      </form>
+    </el-dialog>
+
+    <el-dialog v-model="userOpen" :title="auth.user?.is_platform_admin ? '新建用户' : '邀请企业成员'" width="min(520px, 96vw)" data-testid="user-create-dialog">
+      <form @submit.prevent="createUser">
+        <div class="form-grid">
+          <label>姓名<input v-model.trim="userForm.name" data-testid="user-name" placeholder="例如 新成员" /></label>
+          <label>邮箱<input v-model.trim="userForm.email" data-testid="user-email" placeholder="member@example.com" /></label>
+          <label v-if="auth.user?.is_platform_admin">
+            所属企业
+            <select v-model.number="userForm.firm_id" data-testid="user-firm">
+              <option :value="undefined">请选择</option>
+              <option v-for="f in firms" :key="f.id" :value="f.id">{{ f.name }}</option>
+            </select>
+          </label>
+          <label v-if="auth.user?.is_platform_admin">
+            角色
+            <select v-model="userForm.role" data-testid="user-role">
+              <option value="member">成员</option>
+              <option value="firm_admin">企业管理员</option>
+            </select>
+          </label>
+          <label>初始密码<input v-model.trim="userForm.password" placeholder="默认 orbit123" /></label>
+        </div>
+        <p v-if="userError" class="failure-box" role="alert" data-testid="user-create-error">{{ userError }}</p>
+        <div class="row" style="justify-content: flex-end; margin-top: 12px">
+          <button type="button" class="small" data-testid="user-create-cancel" @click="userOpen = false">取消</button>
+          <button type="submit" class="small primary" data-testid="create-user">{{ auth.user?.is_platform_admin ? '创建用户' : '新增成员' }}</button>
+        </div>
+      </form>
+    </el-dialog>
+
+    <el-dialog v-model="roleOpen" title="修改角色" width="min(420px, 96vw)" data-testid="role-edit-dialog">
+      <p style="margin-top: 0">为「<b>{{ roleTarget?.name }}</b>」<small class="muted">{{ roleTarget?.email }}</small> 设置角色。</p>
+      <label style="display: block">
+        角色
+        <select v-model="roleDraft" data-testid="role-edit-select" style="margin-top: 6px; width: 100%">
+          <option value="member">成员</option>
+          <option value="firm_admin">企业管理员</option>
+        </select>
+      </label>
+      <p v-if="roleError" class="failure-box" role="alert" data-testid="role-edit-error" style="margin-top: 8px">{{ roleError }}</p>
+      <div class="row" style="justify-content: flex-end; margin-top: 12px">
+        <button type="button" class="small" data-testid="role-edit-cancel" :disabled="roleSaving" @click="roleOpen = false">取消</button>
+        <button type="button" class="small primary" data-testid="role-edit-save" :disabled="roleSaving" @click="submitRole">{{ roleSaving ? '保存中…' : '保存' }}</button>
+      </div>
+    </el-dialog>
 
     <el-dialog v-model="resetOpen" title="重置密码" width="min(480px, 94vw)">
       <p style="margin-top: 0">为「<b>{{ resetTarget?.name }}</b>」设置密码。留空将生成一次性临时密码。</p>
@@ -185,6 +219,30 @@ const resetSaving = ref(false)
 const toggleOpen = ref(false)
 const toggleTarget = ref<any>(null)
 const toggleSaving = ref(false)
+const firmOpen = ref(false)
+const firmError = ref('')
+const userOpen = ref(false)
+const userError = ref('')
+const roleOpen = ref(false)
+const roleTarget = ref<any>(null)
+const roleDraft = ref('member')
+const roleError = ref('')
+const roleSaving = ref(false)
+
+function openFirmDialog() {
+  firmError.value = ''
+  firmOpen.value = true
+}
+function openUserDialog() {
+  userError.value = ''
+  userOpen.value = true
+}
+function openRoleDialog(u: any) {
+  roleTarget.value = u
+  roleDraft.value = String(u?.role || 'member')
+  roleError.value = ''
+  roleOpen.value = true
+}
 
 function roleText(role: string) {
   return role === 'platform_admin' ? '平台管理员' : role === 'firm_admin' ? '企业管理员' : '成员'
@@ -264,17 +322,20 @@ async function submitToggle() {
   }
 }
 
-async function changeRole(u: any, event: Event) {
-  const el = event.target as HTMLSelectElement
-  const role = el.value
-  error.value = ''
+async function submitRole() {
+  const u = roleTarget.value
+  if (!u || roleSaving.value) return
+  roleError.value = ''
+  roleSaving.value = true
   try {
-    await api.patch(`/admin/users/${u.id}`, { role })
+    await api.patch(`/admin/users/${u.id}`, { role: roleDraft.value })
     ElMessage.success('角色已更新')
+    roleOpen.value = false
     await load()
   } catch (e) {
-    error.value = errText(e)
-    await load()
+    roleError.value = errText(e)
+  } finally {
+    roleSaving.value = false
   }
 }
 
@@ -299,9 +360,9 @@ async function load() {
 }
 
 async function createFirm() {
-  error.value = ''
+  firmError.value = ''
   if (!firmForm.name || !firmForm.admin_name || !firmForm.admin_email) {
-    error.value = '请填写企业名称、管理员姓名和邮箱'
+    firmError.value = '请填写企业名称、管理员姓名和邮箱'
     return
   }
   try {
@@ -313,16 +374,17 @@ async function createFirm() {
     firmForm.admin_name = ''
     firmForm.admin_email = ''
     firmForm.password = ''
+    firmOpen.value = false
     await load()
   } catch (e) {
-    error.value = errText(e)
+    firmError.value = errText(e)
   }
 }
 
 async function createUser() {
-  error.value = ''
+  userError.value = ''
   if (!userForm.name || !userForm.email) {
-    error.value = '请填写姓名和邮箱'
+    userError.value = '请填写姓名和邮箱'
     return
   }
   try {
@@ -330,7 +392,7 @@ async function createUser() {
     if (userForm.password) payload.password = userForm.password
     if (auth.user?.is_platform_admin) {
       if (!userForm.firm_id) {
-        error.value = '请选择所属企业'
+        userError.value = '请选择所属企业'
         return
       }
       payload.firm_id = userForm.firm_id
@@ -341,9 +403,10 @@ async function createUser() {
     userForm.name = ''
     userForm.email = ''
     userForm.password = ''
+    userOpen.value = false
     await load()
   } catch (e) {
-    error.value = errText(e)
+    userError.value = errText(e)
   }
 }
 

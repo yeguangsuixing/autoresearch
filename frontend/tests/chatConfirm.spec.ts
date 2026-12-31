@@ -105,7 +105,8 @@ describe('ChatView 确认提交（后端异步执行 + 轮询）', () => {
     expect(wrapper.find('[data-testid="chat-input"]').attributes('disabled')).toBeDefined()
     expect(wrapper.find('[data-testid="chat-send"]').attributes('disabled')).toBeDefined()
     expect(wrapper.find('[data-testid="chat-delete"]').attributes('disabled')).toBeDefined()
-    expect(wrapper.find('[data-testid="chat-env-select"]').attributes('disabled')).toBeDefined()
+    // 运行环境改为「切换运行环境」按钮打开弹窗；提交中按钮被禁用
+    expect(wrapper.find('[data-testid="chat-env-edit"]').attributes('disabled')).toBeDefined()
     expect(wrapper.find('[data-testid="chat-contract-validate"]').attributes('disabled')).toBeDefined()
     expect(wrapper.find('[data-testid="chat-tests-btn"]').attributes('disabled')).toBeDefined()
     expect(wrapper.find('[data-testid="chat-rows-btn"]').attributes('disabled')).toBeDefined()

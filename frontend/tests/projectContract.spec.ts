@@ -206,18 +206,43 @@ describe('ProjectView 训练契约', () => {
     expect(latest.find('[data-testid="project-contract-legacy"]').exists()).toBe(false)
   })
 
-  it('可保存项目默认训练启动命令', async () => {
+  it('页面只展示训练启动命令；点击编辑后在弹窗内保存', async () => {
     const template = 'torchrun --nproc_per_node={gpu_count} train.py --seed {seed}'
     vi.mocked(api.put).mockResolvedValue(project({ run_command: template }) as any)
     const wrapper = mountProject(project({ mine: true }))
     await flushPromises()
-    const input = wrapper.find('[data-testid="project-run-command-input"]')
+    // 页面内只展示当前命令，不再直接放输入框与保存按钮
+    expect(wrapper.find('[data-testid="project-run-command"]').text()).toContain('未设置')
+    expect(wrapper.find('[data-testid="project-run-command-input"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="project-run-command-save"]').exists()).toBe(false)
+
+    await wrapper.find('[data-testid="project-run-command-edit"]').trigger('click')
+    await flushPromises()
+    const dialog = wrapper.find('[data-testid="project-run-command-dialog"]')
+    expect(dialog.exists()).toBe(true)
+    const input = dialog.find('[data-testid="project-run-command-input"]')
     expect(input.exists()).toBe(true)
     await input.setValue(template)
     await flushPromises()
-    await wrapper.find('[data-testid="project-run-command-save"]').trigger('click')
+    await dialog.find('[data-testid="project-run-command-save"]').trigger('click')
     await flushPromises()
     expect(api.put).toHaveBeenCalledWith('/projects/1/run-command', { command: template })
+    expect(wrapper.find('[data-testid="project-run-command-dialog"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="project-run-command-value"]').text()).toContain(template)
+  })
+
+  it('编辑训练启动命令时取消不调用接口', async () => {
+    const wrapper = mountProject(project({ mine: true, run_command: 'python train.py' }))
+    await flushPromises()
+    await wrapper.find('[data-testid="project-run-command-edit"]').trigger('click')
+    await flushPromises()
+    const dialog = wrapper.find('[data-testid="project-run-command-dialog"]')
+    await dialog.find('[data-testid="project-run-command-input"]').setValue('python other.py')
+    await dialog.find('[data-testid="project-run-command-cancel"]').trigger('click')
+    await flushPromises()
+    expect(api.put).not.toHaveBeenCalled()
+    expect(wrapper.find('[data-testid="project-run-command-dialog"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="project-run-command-value"]').text()).toContain('python train.py')
   })
 
 })

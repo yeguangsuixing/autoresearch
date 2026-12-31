@@ -21,32 +21,17 @@
         @click="exportChat"
       >{{ exporting ? '导出中…' : '导出对话' }}</button>
       <span class="director-review-interval" data-testid="director-review-interval-setting">
-        <label class="director-review-interval-label" for="director-review-interval-input">定时复盘</label>
-        <input
-          id="director-review-interval-input"
-          v-model.number="reviewIntervalInput"
-          class="director-review-interval-input"
-          type="number"
-          min="0"
-          step="1"
-          data-testid="director-review-interval-input"
-          placeholder="每 N 分钟"
-          :disabled="!projectId || reviewIntervalSaving"
-          aria-label="定时复盘间隔（分钟），0 表示不开启复盘"
-          title="定时复盘间隔（分钟）；0 表示不开启复盘"
-          @keydown.enter.prevent="saveReviewInterval"
-        />
-        <span class="director-review-interval-unit">分钟</span>
+        <span class="director-review-interval-label">定时复盘</span>
+        <span class="director-review-interval-value" data-testid="director-review-interval-value">{{ reviewIntervalDisplay }}</span>
         <button
           type="button"
-          class="small director-review-interval-save"
-          data-testid="director-review-interval-save"
-          :disabled="!projectId || reviewIntervalSaving || !reviewIntervalValid"
-          :title="reviewIntervalTitle"
-          @click="saveReviewInterval"
-        >{{ reviewIntervalSaving ? '保存中…' : '保存' }}</button>
+          class="small"
+          data-testid="director-review-interval-edit"
+          :disabled="!projectId"
+          title="设置定时复盘间隔（分钟）"
+          @click="openReviewIntervalDialog"
+        >编辑</button>
       </span>
-      <span v-if="reviewIntervalIsZero" class="muted director-review-interval-off" data-testid="director-review-interval-off">0 表示不开启复盘</span>
       <span v-if="reviewIntervalError" class="failure-box director-review-interval-error" role="alert" data-testid="director-review-interval-error">{{ reviewIntervalError }}</span>
       <button
         type="button"
@@ -594,6 +579,49 @@
       :live="llmDialogLive"
       :empty-text="llmDialogEmptyText"
     />
+
+  <el-dialog
+    v-model="reviewIntervalOpen"
+    title="定时复盘设置"
+    width="min(440px, 96vw)"
+    data-testid="director-review-interval-dialog"
+    @closed="reviewIntervalError = ''"
+  >
+    <p class="muted" style="margin-top: 0">
+      设置模型训练专家自动复盘项目的间隔（分钟），0 表示不开启复盘；保存后立即生效。
+    </p>
+    <label style="display: block">
+      定时复盘间隔
+      <div class="row" style="gap: 8px; align-items: center; margin-top: 6px">
+        <input
+          id="director-review-interval-input"
+          v-model.number="reviewIntervalInput"
+          class="director-review-interval-input"
+          type="number"
+          min="0"
+          step="1"
+          data-testid="director-review-interval-input"
+          placeholder="每 N 分钟"
+          :disabled="!projectId || reviewIntervalSaving"
+          aria-label="定时复盘间隔（分钟），0 表示不开启复盘"
+        />
+        <span class="director-review-interval-unit">分钟</span>
+      </div>
+    </label>
+    <p v-if="reviewIntervalIsZero" class="muted director-review-interval-off" data-testid="director-review-interval-off" style="margin: 6px 0 0">0 表示不开启复盘</p>
+    <p v-if="reviewIntervalError" class="failure-box director-review-interval-error" role="alert" data-testid="director-review-interval-error" style="margin: 8px 0 0">{{ reviewIntervalError }}</p>
+    <div class="row" style="justify-content: flex-end; margin-top: 12px">
+      <button type="button" class="small" data-testid="director-review-interval-cancel" :disabled="reviewIntervalSaving" @click="reviewIntervalOpen = false">取消</button>
+      <button
+        type="button"
+        class="small primary director-review-interval-save"
+        data-testid="director-review-interval-save"
+        :disabled="!projectId || reviewIntervalSaving || !reviewIntervalValid"
+        :title="reviewIntervalTitle"
+        @click="saveReviewInterval"
+      >{{ reviewIntervalSaving ? '保存中…' : '保存' }}</button>
+    </div>
+  </el-dialog>
   </div>
 </template>
 
@@ -1150,9 +1178,26 @@ async function triggerReview() {
 /* ---------- 定时复盘设置（GET/PUT /projects/{pid}/director/review-settings；0 表示不开启复盘） ---------- */
 
 const reviewIntervalInput = ref<number | string>(0)
+/** 当前已保存生效的复盘间隔（页面展示用；编辑中的输入不影响它） */
+const reviewIntervalSaved = ref<number | string>(0)
 const reviewIntervalSaving = ref(false)
 const reviewIntervalError = ref('')
+const reviewIntervalOpen = ref(false)
 let reviewIntervalSeq = 0
+
+/** 页面展示的当前生效复盘间隔 */
+const reviewIntervalDisplay = computed(() => {
+  const n = Number(reviewIntervalSaved.value)
+  return Number.isFinite(n) && n >= 0 ? `${Math.trunc(n)} 分钟` : '—'
+})
+
+/** 打开编辑弹窗：以当前生效值回填输入框 */
+function openReviewIntervalDialog() {
+  if (!props.projectId) return
+  reviewIntervalError.value = ''
+  reviewIntervalInput.value = reviewIntervalSaved.value
+  reviewIntervalOpen.value = true
+}
 
 const reviewIntervalValid = computed(() => {
   const raw = reviewIntervalInput.value
@@ -1178,7 +1223,9 @@ async function loadReviewInterval() {
     const res = await getDirectorReviewSettings(pid)
     if (seq !== reviewIntervalSeq || props.projectId !== pid) return
     const n = Number(res && (res as any).interval_minutes)
-    reviewIntervalInput.value = Number.isFinite(n) && n >= 0 ? Math.trunc(n) : 0
+    const saved = Number.isFinite(n) && n >= 0 ? Math.trunc(n) : 0
+    reviewIntervalSaved.value = saved
+    reviewIntervalInput.value = saved
   } catch (e) {
     if (seq !== reviewIntervalSeq || props.projectId !== pid) return
     reviewIntervalError.value = errText(e)
@@ -1199,7 +1246,10 @@ async function saveReviewInterval() {
     const res = await saveDirectorReviewSettings(pid, minutes)
     if (props.projectId !== pid) return
     const saved = Number(res && (res as any).interval_minutes)
-    reviewIntervalInput.value = Number.isFinite(saved) && saved >= 0 ? Math.trunc(saved) : minutes
+    const finalMinutes = Number.isFinite(saved) && saved >= 0 ? Math.trunc(saved) : minutes
+    reviewIntervalSaved.value = finalMinutes
+    reviewIntervalInput.value = finalMinutes
+    reviewIntervalOpen.value = false
     const { ElMessage } = await import('element-plus/es/components/message/index')
     ElMessage.success('定时复盘设置已保存')
   } catch (e) {
@@ -1214,6 +1264,8 @@ function resetReviewIntervalState() {
   reviewIntervalSaving.value = false
   reviewIntervalError.value = ''
   reviewIntervalInput.value = 0
+  reviewIntervalSaved.value = 0
+  reviewIntervalOpen.value = false
 }
 
 /* ---------- 模型训练专家生成战略（POST /projects/{pid}/strategy/generate，后台任务轮询状态） ---------- */
@@ -2522,6 +2574,7 @@ onBeforeUnmount(() => {
 .director-review-interval-input { width: 76px; padding: 2px 6px; border: 1px solid #d9e2ee; border-radius: 6px; font: inherit; font-size: 12px; background: #fff; box-sizing: border-box; }
 .director-review-interval-input:focus { outline: none; border-color: #8fb0e6; box-shadow: 0 0 0 2px rgba(61, 107, 234, 0.12); }
 .director-review-interval-input:disabled { background: #f1f4f9; color: #8a97a8; }
+.director-review-interval-value { font-weight: 600; color: #243a56; }
 .director-review-interval-off { font-size: 11.5px; color: #a15c00; }
 .director-review-interval-error { margin: 0; font-size: 12px; }
 .director-strategy-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 6px; font-size: 12px; }</style>

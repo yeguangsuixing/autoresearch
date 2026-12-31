@@ -182,29 +182,7 @@
           :data-session-id="s.id"
           :data-default="isDefaultSession(s) ? '1' : '0'"
         >
-          <template v-if="chatRenamingSessionId === s.id">
-            <div class="goal-session-rename">
-              <input
-                v-model="chatRenameDraft"
-                class="goal-session-rename-input"
-                type="text"
-                data-testid="goal-chat-session-title-input"
-                :maxlength="SESSION_TITLE_MAX"
-                placeholder="输入会话标题（最多 120 字）"
-                aria-label="会话标题"
-                :disabled="chatRenameSaving"
-                @keydown.enter.prevent="saveRenameSession(s)"
-                @keydown.esc.prevent="cancelRenameSession"
-              />
-              <small class="muted" data-testid="goal-chat-session-title-count">{{ chatRenameDraft.trim().length }}/120</small>
-              <button type="button" class="small primary" data-testid="goal-chat-session-title-save" :disabled="chatRenameSaving || !chatRenameDraft.trim() || chatRenameDraft.trim().length > SESSION_TITLE_MAX" @click="saveRenameSession(s)">
-                {{ chatRenameSaving ? '保存中…' : '保存' }}
-              </button>
-              <button type="button" class="small" data-testid="goal-chat-session-title-cancel" :disabled="chatRenameSaving" @click="cancelRenameSession">取消</button>
-              <span v-if="chatRenameError" class="failure-box goal-session-rename-error" role="alert" data-testid="goal-chat-session-rename-error">{{ chatRenameError }}</span>
-            </div>
-          </template>
-          <template v-else>
+          <template>
             <button
               type="button"
               class="goal-session-main"
@@ -626,6 +604,45 @@
     />
     <TargetDialog v-model="reviseOpen" :project="reviseProject" :previous-goal="revisePrevious" @created="onRevised" />
     <GoalEditDialog v-model="editOpen" :goal="goal" @saved="onGoalSaved" />
+
+    <el-dialog
+      v-model="chatRenameOpen"
+      title="重命名会话"
+      width="min(480px, 96vw)"
+      data-testid="goal-chat-session-rename-dialog"
+      @closed="chatRenameError = ''"
+    >
+      <form @submit.prevent="submitRenameSession">
+        <label style="display: block">
+          会话标题（最多 {{ SESSION_TITLE_MAX }} 字）
+          <input
+            v-model="chatRenameDraft"
+            class="goal-session-rename-input"
+            type="text"
+            data-testid="goal-chat-session-title-input"
+            :maxlength="SESSION_TITLE_MAX"
+            placeholder="输入会话标题（最多 120 字）"
+            aria-label="会话标题"
+            :disabled="chatRenameSaving"
+            style="margin-top: 6px; width: 100%"
+          />
+        </label>
+        <div class="row" style="justify-content: space-between; align-items: center; margin-top: 6px">
+          <small class="muted" data-testid="goal-chat-session-title-count">{{ chatRenameDraft.trim().length }}/120</small>
+          <div class="row" style="gap: 8px">
+            <button type="button" class="small" data-testid="goal-chat-session-title-cancel" :disabled="chatRenameSaving" @click="cancelRenameSession">取消</button>
+            <button
+              type="button"
+              class="small primary"
+              data-testid="goal-chat-session-title-save"
+              :disabled="chatRenameSaving || !chatRenameDraft.trim() || chatRenameDraft.trim().length > SESSION_TITLE_MAX"
+              @click="submitRenameSession"
+            >{{ chatRenameSaving ? '保存中…' : '保存' }}</button>
+          </div>
+        </div>
+        <p v-if="chatRenameError" class="failure-box goal-session-rename-error" role="alert" data-testid="goal-chat-session-rename-error" style="margin: 8px 0 0">{{ chatRenameError }}</p>
+      </form>
+    </el-dialog>
 
     <el-dialog v-model="guideOpen" title="编辑约束限制" width="min(560px, 96vw)" data-testid="goal-guide-dialog">
       <p class="muted" style="margin-top: 0">
@@ -1287,8 +1304,9 @@ let chatWindowTargetId: number | null = null
 const chatRestoreSeqs = ref<Record<string, number>>({})
 const chatRefreshTick = ref(0)
 const chatRefreshSeqs = ref<Record<string, number>>({})
-/** 会话重命名内联编辑状态 */
+/** 会话重命名弹窗状态 */
 const chatRenamingSessionId = ref<number | null>(null)
+const chatRenameOpen = ref(false)
 const chatRenameDraft = ref('')
 const chatRenameSaving = ref(false)
 const chatRenameError = ref('')
@@ -1485,6 +1503,7 @@ function teardownGoalChatWindows() {
   chatNewSessionBusy.value = false
   chatDeletingSessionIds.value = []
   chatRenamingSessionId.value = null
+  chatRenameOpen.value = false
   chatRenameDraft.value = ''
   chatRenameSaving.value = false
   chatRenameError.value = ''
@@ -1588,26 +1607,26 @@ async function createChatSession() {
   }
 }
 
-/** 进入改名编辑态（会话列表项上的「改名」按钮 / 双击 / 窗口标题栏按钮共用） */
+/** 打开改名弹窗（会话列表项上的「改名」按钮 / 双击 / 窗口标题栏按钮共用） */
 function startRenameSession(s: CoordinatorSession) {
   chatRenamingSessionId.value = s.id
   chatRenameDraft.value = sessionDisplayTitle(s)
   chatRenameError.value = ''
-  const el = typeof document !== 'undefined' ? document.querySelector('[data-testid="goal-chat-sessions"]') : null
-  if (el && typeof (el as HTMLElement).scrollIntoView === 'function') {
-    try {
-      ;(el as HTMLElement).scrollIntoView({ block: 'nearest' })
-    } catch {
-      /* ignore */
-    }
-  }
+  chatRenameOpen.value = true
 }
 
 function cancelRenameSession() {
   if (chatRenameSaving.value) return
   chatRenamingSessionId.value = null
+  chatRenameOpen.value = false
   chatRenameDraft.value = ''
   chatRenameError.value = ''
+}
+
+/** 弹窗表单提交：按当前目标的重命名对象保存 */
+function submitRenameSession() {
+  const s = chatSessions.value.find((x) => x.id === chatRenamingSessionId.value)
+  if (s) void saveRenameSession(s)
 }
 
 /** 保存改名：PATCH 会话标题（1–120 字），成功后更新列表与已注册窗口的标题 */
@@ -1633,6 +1652,7 @@ async function saveRenameSession(s: CoordinatorSession) {
     const winId = chatWindowId(updated)
     if (windows.items[winId]) windows.updateMeta(winId, { title: sessionWindowTitle(updated) })
     chatRenamingSessionId.value = null
+    chatRenameOpen.value = false
     chatRenameDraft.value = ''
     ElMessage.success('会话已重命名')
   } catch (e) {
