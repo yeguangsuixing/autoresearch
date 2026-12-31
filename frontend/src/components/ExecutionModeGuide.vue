@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
 
 /**
  * 执行方式（platform / executor）对比时序图与使用建议。
@@ -93,6 +93,7 @@ const dialogEl = ref<HTMLElement | null>(null)
 
 function show() {
   open.value = true
+  void nextTick(() => dialogEl.value?.focus())
 }
 function close() {
   open.value = false

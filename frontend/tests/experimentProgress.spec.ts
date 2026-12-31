@@ -252,6 +252,78 @@ describe('ExperimentProgressView 实验进度详情图（时序图）', () => {
     await wrapper.get('[data-testid="ep-back-goal"]').trigger('click')
     expect(pushMock).toHaveBeenCalledWith('/goals/5')
   })
+
+  it('刷新失败时显示错误，下次刷新成功后清除错误', async () => {
+    vi.mocked(api.get).mockRejectedValueOnce(new Error('网络中断'))
+    const wrapper = mount(ExperimentProgressView)
+    wrappers.push(wrapper)
+    await flushPromises()
+    expect(wrapper.get('[data-testid="ep-error"]').text()).toBe('网络中断')
+    expect(wrapper.find('[data-testid="ep-current-stage"]').exists()).toBe(false)
+
+    vi.mocked(api.get).mockResolvedValueOnce(dto() as any)
+    await wrapper.get('[data-testid="ep-refresh"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="ep-error"]').exists()).toBe(false)
+    expect(wrapper.get('[data-testid="ep-current-title"]').text()).toBe('训练运行')
+  })
+
+  it('document.hidden 为 true 时定时器不发起请求', async () => {
+    vi.mocked(api.get).mockResolvedValue(dto() as any)
+    Object.defineProperty(document, 'hidden', { configurable: true, get: () => true })
+    const wrapper = mount(ExperimentProgressView)
+    wrappers.push(wrapper)
+    await flushPromises()
+    expect(api.get).toHaveBeenCalledTimes(1)
+    for (const fn of (window as any).__testTick || []) await fn()
+    await flushPromises()
+    // 隐藏状态下定时器触发但不请求
+    expect(api.get).toHaveBeenCalledTimes(1)
+    // 变为可见后，visibilitychange 触发补一次刷新
+    Object.defineProperty(document, 'hidden', { configurable: true, get: () => false })
+    document.dispatchEvent(new Event('visibilitychange'))
+    await flushPromises()
+    expect(api.get).toHaveBeenCalledTimes(2)
+    wrapper.unmount()
+  })
+
+  it('组件卸载后清除 interval 与 orbit:event / visibilitychange 监听', async () => {
+    vi.mocked(api.get).mockResolvedValue(dto() as any)
+    const clearSpy = vi.spyOn(window, 'clearInterval')
+    const wrapper = mount(ExperimentProgressView)
+    wrappers.push(wrapper)
+    await flushPromises()
+    expect(api.get).toHaveBeenCalledTimes(1)
+    wrapper.unmount()
+    // 卸载时清除了定时器
+    expect(clearSpy).toHaveBeenCalled()
+    // 卸载后 orbit:event 不再触发刷新
+    window.dispatchEvent(new CustomEvent('orbit:event', { detail: { type: 'goal.updated', goal_id: 5 } }))
+    await flushPromises()
+    expect(api.get).toHaveBeenCalledTimes(1)
+    // 卸载后 visibilitychange 不再触发刷新
+    Object.defineProperty(document, 'hidden', { configurable: true, get: () => false })
+    document.dispatchEvent(new Event('visibilitychange'))
+    await flushPromises()
+    expect(api.get).toHaveBeenCalledTimes(1)
+  })
+
+  it('路由参数 expId 变化时重置数据并重新拉取', async () => {
+    route.params = { goalId: '5', expId: '11' } as any
+    vi.mocked(api.get).mockResolvedValue(dto() as any)
+    const wrapper = mount(ExperimentProgressView)
+    wrappers.push(wrapper)
+    await flushPromises()
+    expect(api.get).toHaveBeenCalledWith('/experiments/11/progress-diagram')
+    expect(wrapper.get('[data-testid="ep-title"]').text()).toBe('EXP-3')
+
+    // 切换到另一个实验：清空旧数据、按新 expId 拉取
+    vi.mocked(api.get).mockResolvedValueOnce(dto({ experiment: { id: 22, serial: 4, goal_id: 5 } }) as any)
+    route.params = { goalId: '5', expId: '22' } as any
+    await flushPromises()
+    expect(api.get).toHaveBeenLastCalledWith('/experiments/22/progress-diagram')
+    expect(wrapper.get('[data-testid="ep-title"]').text()).toBe('EXP-4')
+  })
 })
 
 describe('ExperimentProgressModal 弹窗入口', () => {
@@ -407,6 +479,98 @@ describe('ExperimentSequenceDiagram 多子代理横向滚动', () => {
     const back = w.get('[data-testid="seq-arrow-e2"]')
     expect(back.text()).toContain('子代理#2 → 协调者')
     expect(back.classes()).toContain('reverse')
+  })
+
+  it('左移 / 右移按钮调用 scrollBy：右移为正值、左移为负值、behavior=smooth，幅度为 max(240, clientWidth*0.7)', async () => {
+    const actors = [
+      ACTORS[0],
+      ACTORS[1],
+      { key: 'subagent-1', label: '子代理#1', full: '协调者子 Agent #1', kind: 'subagent' },
+      { key: 'subagent-2', label: '子代理#2', full: '协调者子 Agent #2', kind: 'subagent' },
+      ACTORS[2],
+      ACTORS[3],
+      ACTORS[4],
+      ACTORS[5],
+    ]
+    const data: any = {
+      stages: [
+        { key: 'dispatch', title: '派发创建', status: 'done', status_label: '已完成', summary: 'ok', time: '' },
+      ],
+      current_stage: { key: 'dispatch' },
+      sequence: { actors, count: 2, live_count: 0, events: [] },
+    }
+    const w = mount(ExperimentSequenceDiagram, { props: { data } })
+    wrappers.push(w)
+
+    const scroller = w.get('.seq-scroll').element as HTMLElement
+    Object.defineProperty(scroller, 'clientWidth', { configurable: true, value: 800 })
+    const scrollByMock = vi.fn()
+    Object.defineProperty(HTMLElement.prototype, 'scrollBy', {
+      configurable: true,
+      writable: true,
+      value: scrollByMock,
+    })
+    try {
+      await w.get('[data-testid="seq-scroll-right"]').trigger('click')
+      expect(scrollByMock).toHaveBeenCalledTimes(1)
+      expect(scrollByMock).toHaveBeenLastCalledWith({ left: 560, behavior: 'smooth' })
+
+      await w.get('[data-testid="seq-scroll-left"]').trigger('click')
+      expect(scrollByMock).toHaveBeenCalledTimes(2)
+      expect(scrollByMock).toHaveBeenLastCalledWith({ left: -560, behavior: 'smooth' })
+
+      // 容器很窄时，最小幅度兜底为 240
+      Object.defineProperty(scroller, 'clientWidth', { configurable: true, value: 100 })
+      await w.get('[data-testid="seq-scroll-right"]').trigger('click')
+      expect(scrollByMock).toHaveBeenLastCalledWith({ left: 240, behavior: 'smooth' })
+      await w.get('[data-testid="seq-scroll-left"]').trigger('click')
+      expect(scrollByMock).toHaveBeenLastCalledWith({ left: -240, behavior: 'smooth' })
+    } finally {
+      delete (HTMLElement.prototype as any).scrollBy
+    }
+  })
+
+  it('scrollBy 不存在时回退为直接修改 scrollLeft', async () => {
+    const actors = [
+      ACTORS[0],
+      ACTORS[1],
+      { key: 'subagent-1', label: '子代理#1', full: '协调者子 Agent #1', kind: 'subagent' },
+      { key: 'subagent-2', label: '子代理#2', full: '协调者子 Agent #2', kind: 'subagent' },
+      ACTORS[2],
+      ACTORS[3],
+      ACTORS[4],
+      ACTORS[5],
+    ]
+    const data: any = {
+      stages: [
+        { key: 'dispatch', title: '派发创建', status: 'done', status_label: '已完成', summary: 'ok', time: '' },
+      ],
+      current_stage: { key: 'dispatch' },
+      sequence: { actors, count: 2, live_count: 0, events: [] },
+    }
+    const w = mount(ExperimentSequenceDiagram, { props: { data } })
+    wrappers.push(w)
+
+    const scroller = w.get('.seq-scroll').element as HTMLElement
+    Object.defineProperty(scroller, 'clientWidth', { configurable: true, value: 500 })
+    const proto = HTMLElement.prototype as any
+    const savedScrollBy = proto.scrollBy
+    delete proto.scrollBy
+    try {
+      expect(typeof (scroller as any).scrollBy).toBe('undefined')
+      await w.get('[data-testid="seq-scroll-right"]').trigger('click')
+      expect(scroller.scrollLeft).toBe(350)
+      await w.get('[data-testid="seq-scroll-left"]').trigger('click')
+      expect(scroller.scrollLeft).toBe(0)
+    } finally {
+      if (savedScrollBy !== undefined) {
+        Object.defineProperty(HTMLElement.prototype, 'scrollBy', {
+          configurable: true,
+          writable: true,
+          value: savedScrollBy,
+        })
+      }
+    }
   })
 })
 
