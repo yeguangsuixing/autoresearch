@@ -221,6 +221,34 @@ describe('目标页协调者 Question Tool', () => {
     wrapper.unmount()
   })
 
+  it('回答输入框中按 Ctrl+Enter 提交问题回答', async () => {
+    let chatCalls = 0
+    mockApi(() => {
+      chatCalls += 1
+      return Promise.resolve({ messages: [], notices: [], agent_ready: true, pending_question: chatCalls === 1 ? PENDING : null })
+    })
+    vi.mocked(streamRequest).mockResolvedValue(undefined as any)
+    const wrapper = mount(ResearchView, { global: { stubs } })
+    await flushPromises()
+    await openCoordinatorWindow(wrapper)
+
+    await wrapper.find('[data-testid="goal-chat-question-option-0-0"]').trigger('click')
+    const answer1 = wrapper.find('[data-testid="goal-chat-question-answer-1"]')
+    await answer1.setValue('3 轮')
+    await flushPromises()
+    // 第二个回答框 Ctrl+Enter 触发提交整个问题答案
+    await answer1.trigger('keydown', { key: 'Enter', ctrlKey: true })
+    await flushPromises()
+
+    expect(streamRequest).toHaveBeenCalledTimes(1)
+    const [path, body] = vi.mocked(streamRequest).mock.calls[0] as any[]
+    expect(path).toBe('/goals/4/coordinator/messages/stream')
+    expect(body.text).toContain('回答：基准测试集')
+    expect(body.text).toContain('3 轮')
+    expect(dialog(wrapper).exists()).toBe(false)
+    wrapper.unmount()
+  })
+
   it('旧数据/刷新恢复：历史最后一条 assistant 的 ask_user 工具调用恢复弹窗', async () => {
     mockApi(() =>
       Promise.resolve({

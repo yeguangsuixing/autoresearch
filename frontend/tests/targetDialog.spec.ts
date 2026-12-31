@@ -891,4 +891,20 @@ describe('TargetDialog 唤醒项目目标弹窗', () => {
     const payload = vi.mocked(api.post).mock.calls[0][1]
     expect(payload.tests.map((t: TestItem) => t[0])).toEqual(['唤醒测试集A'])
   })
+
+  it('关闭目标弹窗时执行方式对比图也随弹窗卸载从 body 移除', async () => {
+    const wrapper = mountDialog({ project: wakeProject() })
+    await wrapper.find('[data-testid="target-execution-mode"]').setValue('executor')
+    await wrapper.find('[data-testid="target-execution-mode-guide"]').trigger('click')
+    await flushPromises()
+    await nextTick()
+    expect(document.body.querySelector('[data-testid="execution-mode-guide"]')).not.toBeNull()
+
+    // 通过 el-dialog 的 update:modelValue(false) 关闭弹窗
+    await wrapper.setProps({ modelValue: false })
+    await flushPromises()
+    await nextTick()
+    expect(document.body.querySelector('[data-testid="execution-mode-guide"]')).toBeNull()
+    wrapper.unmount()
+  })
 })
