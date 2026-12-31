@@ -8,14 +8,7 @@ vi.mock('../src/api/client', async () => (await import('./helpers/mockApiClient'
 import { api } from '../src/api/client'
 import GoalEditDialog from '../src/components/GoalEditDialog.vue'
 
-const ElDialogStub = defineComponent({
-  name: 'ElDialog',
-  props: { modelValue: Boolean, title: String },
-  emits: ['update:modelValue'],
-  setup(props, { slots }) {
-    return () => (props.modelValue ? h('div', { class: 'el-dialog' }, [h('h3', props.title || ''), slots.default ? slots.default() : null]) : null)
-  },
-})
+import { ElDialogStub } from './helpers/elDialogStub'
 
 const WAKE_DEFS = [
   { key: 'wake_rate', name: '唤醒率', label: '唤醒率 %', unit: '%', direction: 'ge', decimals: 2, format: 'percent', test_metric: 'wake_rate', test_kind: 'wake' },
@@ -97,5 +90,16 @@ describe('GoalEditDialog 按测试集条件', () => {
     await w.find('form').trigger('submit')
     await flushPromises()
     expect(api.patch).toHaveBeenCalledWith('/goals/12', { name: '仅改名' })
+  })
+})
+
+describe('GoalEditDialog Esc 关闭', () => {
+  it('el-dialog 收到 Escape 后触发 update:modelValue(false)', async () => {
+    const w = mountDialog(wakeGoal())
+    const dialog = w.find('.el-dialog')
+    expect(dialog.exists()).toBe(true)
+    await dialog.trigger('keydown', { key: 'Escape' })
+    await flushPromises()
+    expect(w.emitted('update:modelValue')?.[0]).toEqual([false])
   })
 })

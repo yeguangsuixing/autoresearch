@@ -9,20 +9,7 @@ import { api, cancelExperimentAgentMessage, steerExperimentAgentMessage } from '
 import ExperimentAgentDialog from '../src/components/ExperimentAgentDialog.vue'
 import ReportDrawer from '../src/components/ReportDrawer.vue'
 
-const ElDialogStub = defineComponent({
-  name: 'ElDialog',
-  props: { modelValue: Boolean, title: String },
-  emits: ['update:modelValue'],
-  setup(props, { slots }) {
-    return () =>
-      props.modelValue
-        ? h('div', { class: 'el-dialog' }, [
-            h('h3', { 'data-testid': 'dialog-title' }, props.title || ''),
-            slots.default ? slots.default() : null,
-          ])
-        : null
-  },
-})
+import { ElDialogStub } from './helpers/elDialogStub'
 
 function makeTrace(overrides: Partial<ExperimentAgentTrace> = {}): ExperimentAgentTrace {
   return {
@@ -1220,5 +1207,16 @@ describe('ExperimentAgentDialog 协调者消息状态', () => {
     expect(byText('协调者已送达消息').find('[data-testid="exp-agent-cancel-queued"]').exists()).toBe(false)
     expect(byText('协调者已确认消息').find('[data-testid="exp-agent-cancel-queued"]').exists()).toBe(false)
     expect(byText('协调者已过期消息').find('[data-testid="exp-agent-cancel-queued"]').exists()).toBe(false)
+  })
+})
+
+describe('ExperimentAgentDialog Esc 关闭', () => {
+  it('el-dialog 收到 Escape 后触发 update:modelValue(false)', async () => {
+    const wrapper = await mountDialogReady(makeTrace({ events: [] }))
+    const dialog = wrapper.find('.el-dialog')
+    expect(dialog.exists()).toBe(true)
+    await dialog.trigger('keydown', { key: 'Escape' })
+    await flushPromises()
+    expect(wrapper.emitted('update:modelValue')?.[0]).toEqual([false])
   })
 })

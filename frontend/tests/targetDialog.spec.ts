@@ -11,17 +11,7 @@ vi.mock('element-plus/es/components/message/index', async () => (await import('.
 import { api } from '../src/api/client'
 import TargetDialog from '../src/components/TargetDialog.vue'
 
-const ElDialogStub = defineComponent({
-  name: 'ElDialog',
-  props: { modelValue: Boolean, title: String },
-  emits: ['update:modelValue'],
-  setup(props, { slots }) {
-    return () =>
-      props.modelValue
-        ? h('div', { class: 'el-dialog' }, [h('h3', props.title || ''), slots.default ? slots.default() : null])
-        : null
-  },
-})
+import { ElDialogStub } from './helpers/elDialogStub'
 
 const WAKE_DEFS: MetricDef[] = [
   {
@@ -890,5 +880,23 @@ describe('TargetDialog 唤醒项目目标弹窗', () => {
     expect(vi.mocked(api.post).mock.calls[0][0]).toBe('/goals/16/revise')
     const payload = vi.mocked(api.post).mock.calls[0][1]
     expect(payload.tests.map((t: TestItem) => t[0])).toEqual(['唤醒测试集A'])
+  })
+})
+
+describe('TargetDialog Esc 关闭', () => {
+  beforeEach(() => {
+    vi.mocked(api.post).mockReset()
+  })
+
+  it('el-dialog 收到 Escape 后触发 update:modelValue(false)，未保存的目标不会被提交', async () => {
+    const wrapper = mountDialog({ project: wakeProject() })
+    const dialog = wrapper.find('.el-dialog')
+    expect(dialog.exists()).toBe(true)
+    // 先改动表单形成“未保存”状态
+    await wrapper.find('[data-testid="target-name"]').setValue('Esc 中断的草稿目标')
+    await dialog.trigger('keydown', { key: 'Escape' })
+    await flushPromises()
+    expect(wrapper.emitted('update:modelValue')?.[0]).toEqual([false])
+    expect(api.post).not.toHaveBeenCalled()
   })
 })

@@ -55,21 +55,8 @@ function reportData(unstarted = false) {
   }
 }
 
-const ElDialogStub = defineComponent({
-  name: 'ElDialog',
-  props: { modelValue: Boolean, title: String },
-  emits: ['update:modelValue'],
-  setup(props, { slots }) {
-    return () =>
-      props.modelValue
-        ? h('div', { class: 'el-dialog-stub' }, [
-            h('h3', props.title || ''),
-            slots.default ? slots.default() : null,
-            slots.footer ? slots.footer() : null,
-          ])
-        : null
-  },
-})
+import { makeElDialogStub } from './helpers/elDialogStub'
+const ElDialogStub = makeElDialogStub({ withTitle: true })
 
 const OpsStub = {
   name: 'ExperimentOpsDialog',
@@ -363,5 +350,21 @@ describe('ReportDrawer 结论速览与明细折叠', () => {
     expect(agentBlock.exists()).toBe(true)
     expect(agentBlock.find('h4').text()).toBe('执行者 Agent 回报（模型生成）')
     wrapper.unmount()
+  })
+})
+
+describe('ReportDrawer Esc 关闭', () => {
+  it('抽屉内 el-dialog（重派确认）收到 Escape 后触发 update:modelValue(false)', async () => {
+    const wrapper = mountDrawer(true)
+    await flushPromises()
+    await wrapper.find('[data-testid="redispatch-exp"]').trigger('click')
+    await flushPromises()
+    const dialog = wrapper.find('.el-dialog')
+    expect(dialog.exists()).toBe(true)
+    await dialog.trigger('keydown', { key: 'Escape' })
+    await flushPromises()
+    // 重派确认弹窗 v-model 为 redispatchOpen：Escape 关闭应让弹窗消失，且不调用重派接口
+    expect(wrapper.find('[data-testid="redispatch-dialog"]').exists()).toBe(false)
+    expect(api.post).not.toHaveBeenCalled()
   })
 })
