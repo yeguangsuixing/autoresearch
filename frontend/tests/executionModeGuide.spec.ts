@@ -233,4 +233,22 @@ describe('ExecutionModeGuide 执行方式对比时序图与建议', () => {
     expect(btn.attributes('aria-expanded')).toBe('true')
     expect(document.body.querySelector('[data-testid="execution-mode-guide"]')).not.toBeNull()
   })
+
+  it('打开后焦点进入弹窗（.exec-guide-modal），关闭后 aria-expanded 同步回 false', async () => {
+    const wrapper = mountGuide('platform')
+    const trigger = wrapper.get('[data-testid="execution-mode-guide-btn"]')
+    expect(trigger.attributes('aria-expanded')).toBe('false')
+    await trigger.trigger('click')
+    await nextTick()
+    await nextTick()
+    const modal = document.body.querySelector('.exec-guide-modal') as HTMLElement | null
+    expect(modal).not.toBeNull()
+    expect(document.activeElement).toBe(modal)
+    expect(trigger.attributes('aria-expanded')).toBe('true')
+
+    ;(modal!.querySelector('[data-testid="execution-mode-guide-close"]') as HTMLElement).click()
+    await nextTick()
+    expect(document.body.querySelector('[data-testid="execution-mode-guide"]')).toBeNull()
+    expect(trigger.attributes('aria-expanded')).toBe('false')
+  })
 })

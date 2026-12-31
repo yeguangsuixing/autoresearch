@@ -21,6 +21,7 @@ vi.mock('vue-router', () => ({
   useRouter: () => ({ push: vi.fn() }),
 }))
 
+import { ElMessage } from 'element-plus/es/components/message/index'
 import { api } from '../src/api/client'
 import ResearchView from '../src/views/ResearchView.vue'
 
@@ -160,6 +161,32 @@ describe('目标详情页顶部右上角执行方式', () => {
     expect(wrapper.find('[data-testid="goal-execution-mode"]').exists()).toBe(false)
     expect(wrapper.find('[data-testid="goal-execution-mode-readonly"]').text()).toBe('执行者 Agent 监督')
     expect(wrapper.find('[data-testid="goal-execution-mode-guide"]').exists()).toBe(true)
+    wrapper.unmount()
+  })
+
+  it('切换执行方式 API 失败时：显示错误、execution_mode 显示不变、busy 恢复为 false', async () => {
+    vi.mocked(api.put).mockRejectedValueOnce(new Error('仅所有者可切换'))
+    const wrapper = await mountView(goalDetail({ execution_mode: 'platform' }))
+    const select = wrapper.find('[data-testid="goal-execution-mode"]')
+    expect((select.element as HTMLSelectElement).value).toBe('platform')
+    expect((select.element as HTMLSelectElement).disabled).toBe(false)
+
+    await select.setValue('executor')
+    await flushPromises()
+    await nextTick()
+
+    expect(api.put).toHaveBeenCalledWith('/goals/4/execution-mode', { execution_mode: 'executor' })
+    // 失败：显示错误提示
+    const err = wrapper.find('[data-testid="goal-error"]')
+    expect(err.exists()).toBe(true)
+    expect(err.text()).toContain('仅所有者可切换')
+    // 失败：当前 execution_mode 显示保持 platform 不变
+    const selectAfter = wrapper.find('[data-testid="goal-execution-mode"]')
+    expect((selectAfter.element as HTMLSelectElement).value).toBe('platform')
+    // busy 恢复为 false：select 不再禁用
+    expect((selectAfter.element as HTMLSelectElement).disabled).toBe(false)
+    // 未弹出成功提示
+    expect(ElMessage.success).not.toHaveBeenCalled()
     wrapper.unmount()
   })
 })
