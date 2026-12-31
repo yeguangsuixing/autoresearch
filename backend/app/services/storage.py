@@ -1107,3 +1107,111 @@ def create_user(db: Session, user: User, payload: dict) -> dict:
     db.add(AuditLog(firm_id=int(firm_id), user_id=user.id, action="user.create", detail={"user_id": new_user.id, "role": role}))
     db.commit()
     return {"id": new_user.id, "name": new_user.name, "email": new_user.email, "role": new_user.role, "firm_id": new_user.firm_id}
+
+
+def _reassign_user_data(db: Session, target: User, receiver: User) -> dict:
+    """把离职账号名下的数据归属转给接收人；返回各表转移计数。"""
+    from sqlalchemy import update
+
+    from app.models import (
+        Benchmark,
+        ConversationDraft,
+        DataBreedingTask,
+        EvalSet,
+        IntranetSite,
+        MCPServer,
+        Project,
+        ProjectDirectorMessage,
+        ProjectStrategy,
+        UploadedFile,
+    )
+
+    counts: dict[str, int] = {}
+    for model, col in (
+        (Project, "owner_id"),
+        (EvalSet, "owner_id"),
+        (Benchmark, "owner_id"),
+        (ProjectStrategy, "user_id"),
+        (ProjectDirectorMessage, "user_id"),
+        (MCPServer, "user_id"),
+        (IntranetSite, "user_id"),
+        (UploadedFile, "user_id"),
+        (ConversationDraft, "user_id"),
+        (DataBreedingTask, "user_id"),
+    ):
+        field = getattr(model, col)
+        res = db.execute(update(model).where(field == target.id).values({field: receiver.id}))
+        if res.rowcount:
+            counts[model.__tablename__] = res.rowcount
+    return counts
+
+
+def delete_user(db: Session, actor: User, target_id: int, receiver_id: int | None = None) -> dict:
+    """删除账号：把其项目/环境等业务数据转给接收人（若提供），并删除私人数据。
+
+    - 不允许删自己；不允许删平台管理员（需先降级）；至少保留一个企业管理员；
+    - 提供 receiver_id 时必须同企业、且不是被删者本人；
+    - 未提供接收人时：若该账号名下仍有 Project/训练环境 等业务数据则 409 拒绝（避免孤儿数据），
+      无业务数据的纯成员账号可直接删除；
+    - 私人数据（Agent 配置、提示词模板、站内通知、草稿、会话）直接删除。
+    """
+    from sqlalchemy import delete as sqla_delete
+
+    from app.models import (
+        AgentConfig,
+        ConversationDraft,
+        Project,
+        PromptTemplate,
+        TrainingEnv,
+        UserNotification,
+    )
+
+    if actor.role not in ("platform_admin", "firm_admin"):
+        raise HTTPException(status_code=403, detail="需要管理员权限")
+    if int(target_id) == actor.id:
+        raise HTTPException(status_code=422, detail="不能删除自己的账号")
+    target = _get_manageable_user(db, actor, target_id)
+    if target.role == "platform_admin":
+        raise HTTPException(status_code=422, detail="平台管理员账号不可删除")
+
+    # 需要转移的业务数据是否存在
+    has_projects = bool(db.scalar(select(Project.id).where(Project.owner_id == target.id).limit(1)))
+    has_envs = bool(db.scalar(select(TrainingEnv.id).where(TrainingEnv.owner_id == target.id).limit(1)))
+    has_business = has_projects or has_envs
+
+    receiver = None
+    if receiver_id is not None:
+        receiver = db.get(User, int(receiver_id))
+        if receiver is None or not receiver.is_active:
+            raise HTTPException(status_code=422, detail="接收人不存在或已停用")
+        if receiver.id == target.id:
+            raise HTTPException(status_code=422, detail="接收人不能是被删除的账号")
+        if receiver.firm_id != target.firm_id:
+            raise HTTPException(status_code=422, detail="接收人必须与被删除账号属于同一企业")
+    elif has_business:
+        raise HTTPException(status_code=409, detail="该账号名下仍有项目或运行环境，请指定数据接收人后再删除")
+
+    counts: dict[str, int] = {}
+    if receiver is not None:
+        counts = _reassign_user_data(db, target, receiver)
+        # 训练环境与评测集/基准：环境归属转移（先统计后统一走上面已有的 owner 字段）
+        from sqlalchemy import update
+
+        res = db.execute(update(TrainingEnv).where(TrainingEnv.owner_id == target.id).values(owner_id=receiver.id))
+        if res.rowcount:
+            counts["training_envs"] = res.rowcount
+
+    # 私人数据删除
+    for model in (UserNotification, AgentConfig, PromptTemplate, ConversationDraft):
+        field = getattr(model, "user_id", None)
+        if field is not None:
+            db.execute(sqla_delete(model).where(field == target.id))
+
+    db.add(AuditLog(
+        firm_id=target.firm_id, user_id=actor.id, action="user.delete",
+        detail={"user_id": target.id, "email": target.email, "receiver_id": receiver.id if receiver else None,
+                "reassigned": counts},
+    ))
+    db.delete(target)
+    db.commit()
+    return {"deleted": True, "user_id": int(target_id), "reassigned": counts}

@@ -67,6 +67,11 @@
                       :data-testid="'toggle-user-' + u.id"
                       @click="openToggle(u)"
                     >{{ u.is_active ? '停用' : '启用' }}</button>
+                    <button
+                      class="small danger"
+                      :data-testid="'delete-user-' + u.id"
+                      @click="openDelete(u)"
+                    >删除</button>
                   </template>
                   <small v-else-if="u.id === auth.user?.id" class="muted">当前账号</small>
                 </div>
@@ -183,13 +188,39 @@
       </div>
     </el-dialog>
 
+    <el-dialog v-model="deleteOpen" title="删除账号" width="min(460px, 94vw)" data-testid="delete-user-dialog">
+      <p style="margin-top: 0">删除后该账号无法登录；其名下项目、运行环境等业务数据将转移给下方指定的接收人，私人数据（Agent 配置、模板、通知、草稿）一并删除。</p>
+      <p data-testid="delete-user-name"><b>{{ deleteTarget?.name }}</b> <small class="muted">{{ deleteTarget?.email }}</small></p>
+      <label style="display: block; margin-top: 10px">
+        数据接收人
+        <select v-model.number="deleteReceiver" data-testid="delete-receiver" style="width: 100%; margin-top: 6px">
+          <option :value="0">（无业务数据时可不选）</option>
+          <option v-for="r in deleteReceiverOptions" :key="r.id" :value="r.id">{{ r.name }} · {{ r.email }}</option>
+        </select>
+      </label>
+      <p v-if="deleteError" class="failure-box" role="alert" data-testid="delete-user-error" style="margin-top: 8px">{{ deleteError }}</p>
+      <div class="row" style="justify-content: flex-end; gap: 8px; margin-top: 12px">
+        <button class="small" data-testid="delete-user-cancel" :disabled="deleteSaving" @click="deleteOpen = false">取消</button>
+        <button class="danger small" data-testid="delete-user-confirm" :disabled="deleteSaving" @click="submitDelete">
+          {{ deleteSaving ? '删除中…' : '确认删除' }}
+        </button>
+      </div>
+    </el-dialog>
+
     <section v-if="audit.length" class="panel">
-      <h2>最近操作审计</h2>
+      <div class="between">
+        <h2 style="margin: 0">最近操作审计</h2>
+        <div class="row" style="gap: 8px; flex-wrap: wrap; align-items: center">
+          <input v-model.trim="auditFilter.action" data-testid="audit-action" placeholder="动作前缀（如 user.）" style="width: 150px" @keyup.enter="loadAudit(1)" />
+          <button class="small" data-testid="audit-filter" @click="loadAudit(1)">筛选</button>
+          <button class="small" data-testid="audit-reset" @click="resetAuditFilter">重置</button>
+        </div>
+      </div>
       <div class="scroll">
         <table>
           <thead><tr><th>时间</th><th>动作</th><th>详情</th></tr></thead>
           <tbody>
-            <tr v-for="a in audit.slice(0, 20)" :key="a.id">
+            <tr v-for="a in audit" :key="a.id">
               <td>{{ a.created_at }}</td>
               <td>{{ a.action }}</td>
               <td style="white-space: normal">{{ JSON.stringify(a.detail) }}</td>
@@ -197,12 +228,19 @@
           </tbody>
         </table>
       </div>
+      <div class="between" style="margin-top: 8px">
+        <small class="muted" data-testid="audit-total">共 {{ auditTotal }} 条 · 第 {{ auditPage }} 页</small>
+        <div class="row" style="gap: 6px">
+          <button class="small" :disabled="auditPage <= 1" data-testid="audit-prev" @click="loadAudit(auditPage - 1)">上一页</button>
+          <button class="small" :disabled="auditPage * auditPageSize >= auditTotal" data-testid="audit-next" @click="loadAudit(auditPage + 1)">下一页</button>
+        </div>
+      </div>
     </section>
   </div>
 </template>
 
 <script setup lang="ts">
-import { onMounted, reactive, ref, watch } from 'vue'
+import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus/es/components/message/index'
 import { api } from '../api/client'
 import { useAuthStore } from '../stores/auth'
@@ -233,6 +271,24 @@ const roleTarget = ref<any>(null)
 const roleDraft = ref('member')
 const roleError = ref('')
 const roleSaving = ref(false)
+// 删除账号（带数据接收人）
+const deleteOpen = ref(false)
+const deleteTarget = ref<any>(null)
+const deleteReceiver = ref(0)
+const deleteError = ref('')
+const deleteSaving = ref(false)
+// 审计分页 / 过滤
+const auditFilter = reactive({ action: '' })
+const auditPage = ref(1)
+const auditPageSize = ref(50)
+const auditTotal = ref(0)
+
+/** 删除账号时可选的数据接收人：本企业内、启用中、且不是被删者本人。 */
+const deleteReceiverOptions = computed(() => {
+  const target = deleteTarget.value
+  if (!target) return []
+  return users.value.filter((u: any) => u.id !== target.id && u.is_active && u.firm_id === target.firm_id)
+})
 
 function openFirmDialog() {
   firmError.value = ''
@@ -353,14 +409,57 @@ async function load() {
     }
     const res = await api.get('/admin/users')
     users.value = res.users
-    try {
-      const a = await api.get('/admin/audit')
-      audit.value = a.logs
-    } catch {
-      audit.value = []
-    }
+    await loadAudit(1)
   } catch (e) {
     error.value = errText(e)
+  }
+}
+
+async function loadAudit(page = auditPage.value) {
+  try {
+    const params = new URLSearchParams()
+    if (auditFilter.action) params.set('action', auditFilter.action)
+    params.set('page', String(page))
+    params.set('page_size', String(auditPageSize.value))
+    const a = await api.get(`/admin/audit?${params.toString()}`)
+    audit.value = a.logs || []
+    auditTotal.value = a.total || 0
+    auditPage.value = a.page || page
+  } catch {
+    audit.value = []
+    auditTotal.value = 0
+  }
+}
+
+function resetAuditFilter() {
+  auditFilter.action = ''
+  void loadAudit(1)
+}
+
+function openDelete(u: any) {
+  deleteTarget.value = u
+  deleteReceiver.value = 0
+  deleteError.value = ''
+  deleteOpen.value = true
+}
+
+async function submitDelete() {
+  const target = deleteTarget.value
+  if (!target || deleteSaving.value) return
+  deleteError.value = ''
+  deleteSaving.value = true
+  try {
+    const query = deleteReceiver.value ? `?receiver_id=${deleteReceiver.value}` : ''
+    const res = await api.del(`/admin/users/${target.id}${query}`)
+    const reassigned = res?.reassigned && Object.keys(res.reassigned).length
+      ? `，已转移：${Object.entries(res.reassigned).map(([k, v]) => `${k} ${v} 项`).join('、')}` : ''
+    ElMessage.success(`账号已删除${reassigned}`)
+    deleteOpen.value = false
+    await load()
+  } catch (e) {
+    deleteError.value = errText(e)
+  } finally {
+    deleteSaving.value = false
   }
 }
 

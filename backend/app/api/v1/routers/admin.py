@@ -81,12 +81,69 @@ def admin_reset_password(user_id: int, body: ResetPasswordBody, user: User = Dep
     return storage.reset_user_password(db, user, user_id, body.password)
 
 
+@router.delete("/admin/users/{user_id}")
+def admin_delete_user(
+    user_id: int, receiver_id: int | None = None,
+    user: User = Depends(get_current_user), db: Session = Depends(get_db),
+):
+    """删除账号（可带数据接收人 receiver_id）：项目/环境等业务数据转给接收人，私人数据一并删除。"""
+    return storage.delete_user(db, user, user_id, receiver_id)
+
+
+class AuditQueryBody(BaseModel):
+    # 审计查询过滤：action 前缀匹配、user_id、start/end（ISO 字符串，含端点）、分页
+    action: str | None = None
+    user_id: int | None = None
+    start: str | None = None
+    end: str | None = None
+    page: int = 1
+    page_size: int = 50
+
+
 @router.get("/admin/audit")
-def admin_audit(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+def admin_audit(
+    action: str | None = None, user_id: int | None = None,
+    start: str | None = None, end: str | None = None,
+    page: int = 1, page_size: int = 50,
+    user: User = Depends(get_current_user), db: Session = Depends(get_db),
+):
+    """最近操作审计：支持 action 前缀 / user_id / 时间范围过滤与分页（page_size 上限 200）。"""
     if user.role not in ("platform_admin", "firm_admin"):
         raise HTTPException(status_code=403, detail="需要管理员权限")
-    q = select(AuditLog).order_by(AuditLog.id.desc()).limit(100)
+
+    from datetime import datetime, timezone
+
+    from sqlalchemy import func as sqla_func
+
+    q = select(AuditLog)
     if user.role != "platform_admin":
         q = q.where(AuditLog.firm_id == user.firm_id)
-    rows = db.scalars(q).all()
-    return {"logs": [{"id": r.id, "action": r.action, "detail": r.detail, "created_at": local_str(r.created_at)} for r in rows]}
+    if action:
+        q = q.where(AuditLog.action.like(f"{action}%"))
+    if user_id is not None:
+        q = q.where(AuditLog.user_id == int(user_id))
+    if start:
+        try:
+            dt = datetime.fromisoformat(start)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            q = q.where(AuditLog.created_at >= dt.astimezone(timezone.utc).replace(tzinfo=None))
+        except ValueError:
+            raise HTTPException(status_code=422, detail="start 需为 ISO 时间字符串")
+    if end:
+        try:
+            dt = datetime.fromisoformat(end)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            q = q.where(AuditLog.created_at <= dt.astimezone(timezone.utc).replace(tzinfo=None))
+        except ValueError:
+            raise HTTPException(status_code=422, detail="end 需为 ISO 时间字符串")
+
+    page = max(1, int(page or 1))
+    page_size = max(1, min(200, int(page_size or 50)))
+    total = db.scalar(q.with_only_columns(sqla_func.count(AuditLog.id)).order_by(None)) or 0
+    rows = db.scalars(q.order_by(AuditLog.id.desc()).offset((page - 1) * page_size).limit(page_size)).all()
+    return {
+        "logs": [{"id": r.id, "action": r.action, "detail": r.detail, "created_at": local_str(r.created_at)} for r in rows],
+        "total": int(total), "page": page, "page_size": page_size,
+    }
