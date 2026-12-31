@@ -12,7 +12,7 @@
       <div>
         <h1 ref="goalTitleRef" style="margin: 0 0 4px" data-testid="goal-title">
           {{ goal.project_name }} / {{ goal.name }}
-          <span class="em" :class="stateClass(goal.state)">{{ goal.state }}</span>
+          <GoalStateFlowDialog :current-state="goal.state" />
           <span
             v-if="goal.continue_optimizing && goal.target_met && goal.state === '研究中'"
             class="em goal-continue-badge"
@@ -704,6 +704,7 @@ import GoalConditionOverview from '../components/GoalConditionOverview.vue'
 import GoalPlanCard from '../components/GoalPlanCard.vue'
 import GoalEventsPanel from '../components/GoalEventsPanel.vue'
 import GoalSettingsPanel from '../components/GoalSettingsPanel.vue'
+import GoalStateFlowDialog from '../components/GoalStateFlowDialog.vue'
 import GoalStrategyPanel from '../components/GoalStrategyPanel.vue'
 import SlotTimeline from '../components/SlotTimeline.vue'
 import TrendChart from '../components/TrendChart.vue'
@@ -712,7 +713,7 @@ import { useWindowsStore } from '../stores/windows'
 import { useUiStore } from '../stores/ui'
 import { buildRevisePrevious, buildReviseProject } from '../utils/targetRevision'
 import { goalModeNote as goalModeText, resolveRunMode } from '../utils/mode'
-import { allMetricsBlank, errText, fmtDateTime, remoteStatusLabel, stateClass } from '../utils/format'
+import { allMetricsBlank, errText, fmtDateTime, remoteStatusLabel } from '../utils/format'
 import { graphDataSignature } from '../utils/graphSignature'
 import { useLatestRequest } from '../utils/useLatestRequest'
 import { useOrbitEvent } from '../utils/useOrbitEvent'

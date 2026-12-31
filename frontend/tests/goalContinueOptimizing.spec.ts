@@ -197,6 +197,32 @@ describe('目标详情页「目标持续优化」开关', () => {
   })
 })
 
+describe('目标详情页标题状态：点击弹出状态转换图', () => {
+  it('标题状态胶囊可点击，点击后弹出状态转换图并高亮当前状态', async () => {
+    mockGet(goalDetail({ state: '已暂停' }))
+    const wrapper = mount(ResearchView, { global: { stubs } })
+    await flushPromises()
+
+    const trigger = wrapper.find('[data-testid="goal-state-trigger"]')
+    expect(trigger.exists()).toBe(true)
+    expect(trigger.text()).toContain('已暂停')
+    expect(wrapper.find('[data-testid="goal-state-flow-dialog"]').exists()).toBe(false)
+
+    await trigger.trigger('click')
+    await flushPromises()
+    const dialog = wrapper.find('[data-testid="goal-state-flow-dialog"]')
+    expect(dialog.exists()).toBe(true)
+    expect(dialog.text()).toContain('目标状态转换图')
+    expect(dialog.find('[data-testid="gsf-node-已暂停"]').classes()).toContain('is-current')
+
+    // 关闭后弹窗消失
+    await dialog.find('[data-testid="goal-state-flow-close"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="goal-state-flow-dialog"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+})
+
 describe('TargetDialog 目标持续优化勾选项', () => {
   const legacyProject = (): any => ({
     id: 11, name: '图像分类项目', domain: 0, task_type: 'vision', task_type_label: '视觉',
