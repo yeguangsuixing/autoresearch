@@ -90,6 +90,28 @@ def admin_delete_user(
     return storage.delete_user(db, user, user_id, receiver_id)
 
 
+@router.post("/admin/users/{user_id}/reset-code")
+def admin_issue_reset_code(user_id: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    """生成一次性密码重置码（30 分钟有效）：用户可在登录页「忘记密码」凭码自助设置新密码。"""
+    return storage.issue_password_reset_code(db, user, user_id)
+
+
+@router.post("/admin/users/{user_id}/revoke-sessions")
+def admin_revoke_sessions(user_id: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    """吊销目标账号的所有登录会话（旧令牌立即失效，需重新登录）。"""
+    return storage.revoke_user_sessions(db, user, user_id)
+
+
+class FirmPatchBody(BaseModel):
+    name: str
+
+
+@router.patch("/admin/firms/{firm_id}")
+def admin_update_firm(firm_id: int, body: FirmPatchBody, user: User = Depends(require_platform_admin), db: Session = Depends(get_db)):
+    """修改企业名称（平台管理员）。"""
+    return storage.update_firm(db, user, firm_id, body.model_dump())
+
+
 class AuditQueryBody(BaseModel):
     # 审计查询过滤：action 前缀匹配、user_id、start/end（ISO 字符串，含端点）、分页
     action: str | None = None

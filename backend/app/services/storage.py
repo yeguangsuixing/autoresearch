@@ -1215,3 +1215,97 @@ def delete_user(db: Session, actor: User, target_id: int, receiver_id: int | Non
     db.delete(target)
     db.commit()
     return {"deleted": True, "user_id": int(target_id), "reassigned": counts}
+
+
+# ---------------------------------------------------------------- 忘记密码自助重置码
+RESET_CODE_TTL_MINUTES = 30
+
+
+def issue_password_reset_code(db: Session, actor: User, target_id: int) -> dict:
+    """管理员生成一次性密码重置码（30 分钟有效，只返回一次明文）；用户凭码在登录页自助改密。
+
+    - 仅本企业成员（企业管理员）；平台管理员可对任意非平台管理员账号生成；
+    - 不允许给自己生成（请用修改密码）；
+    - 生成后旧码失效；重置码只存哈希，审计不记明文。
+    """
+    import hashlib
+
+    from app.services.login_security import generate_temp_password
+
+    if actor.role not in ("platform_admin", "firm_admin"):
+        raise HTTPException(status_code=403, detail="需要管理员权限")
+    if int(target_id) == actor.id:
+        raise HTTPException(status_code=422, detail="请使用「修改密码」修改自己的密码")
+    target = _get_manageable_user(db, actor, target_id)
+    code = generate_temp_password()[:8].upper()
+    target.password_reset_code_hash = hashlib.sha256(code.encode()).hexdigest()
+    target.password_reset_expires_at = utcnow() + timedelta(minutes=RESET_CODE_TTL_MINUTES)
+    db.add(AuditLog(
+        firm_id=target.firm_id, user_id=actor.id, action="user.reset_code_issue",
+        detail={"user_id": target.id, "ttl_minutes": RESET_CODE_TTL_MINUTES},
+    ))
+    db.commit()
+    return {"user_id": target.id, "code": code, "expires_minutes": RESET_CODE_TTL_MINUTES}
+
+
+def redeem_password_reset_code(db: Session, email: str, code: str, new_password: str) -> None:
+    """用户凭重置码自助设置新密码（公开接口，不需要登录）。码一次性、限时。"""
+    import hashlib
+
+    from app.core.security import hash_password
+
+    email_norm = str(email or "").strip().lower()
+    user = db.scalar(select(User).where(User.email == email_norm))
+    if user is None or not user.is_active:
+        raise HTTPException(status_code=422, detail="邮箱或重置码不正确")
+    stored = getattr(user, "password_reset_code_hash", None)
+    expires = getattr(user, "password_reset_expires_at", None)
+    if not stored or not expires or utcnow() > expires:
+        raise HTTPException(status_code=422, detail="重置码已过期或不存在，请重新申请")
+    if hashlib.sha256(str(code or "").strip().upper().encode()).hexdigest() != stored:
+        raise HTTPException(status_code=422, detail="邮箱或重置码不正确")
+    err = _password_error(new_password)
+    if err:
+        raise HTTPException(status_code=422, detail=err)
+    user.password_hash = hash_password(new_password)
+    user.token_version = int(getattr(user, "token_version", 0) or 0) + 1
+    user.must_change_password = False
+    user.password_reset_code_hash = None
+    user.password_reset_expires_at = None
+    # 解锁账号（忘记密码常伴随多次输错被锁）
+    user.failed_login_count = 0
+    user.locked_until = None
+    db.add(AuditLog(firm_id=user.firm_id, user_id=user.id, action="user.reset_code_redeem",
+                    detail={"user_id": user.id}))
+    db.commit()
+
+
+# ---------------------------------------------------------------- 企业与会话
+def update_firm(db: Session, actor: User, firm_id: int, payload: dict) -> dict:
+    """平台管理员修改企业名称。"""
+    if actor.role != "platform_admin":
+        raise HTTPException(status_code=403, detail="需要平台管理员权限")
+    firm = db.get(Firm, int(firm_id))
+    if firm is None:
+        raise HTTPException(status_code=404, detail="企业不存在")
+    name = str(payload.get("name", "")).strip()
+    if not name:
+        raise HTTPException(status_code=422, detail="企业名称不能为空")
+    old = firm.name
+    firm.name = name
+    db.add(AuditLog(firm_id=firm.id, user_id=actor.id, action="firm.update",
+                    detail={"firm_id": firm.id, "old_name": old, "new_name": name}))
+    db.commit()
+    return {"id": firm.id, "name": firm.name}
+
+
+def revoke_user_sessions(db: Session, actor: User, target_id: int) -> dict:
+    """吊销目标账号的所有登录会话：递增 token_version，旧令牌立即失效。"""
+    if actor.role not in ("platform_admin", "firm_admin"):
+        raise HTTPException(status_code=403, detail="需要管理员权限")
+    target = _get_manageable_user(db, actor, target_id)
+    target.token_version = int(getattr(target, "token_version", 0) or 0) + 1
+    db.add(AuditLog(firm_id=target.firm_id, user_id=actor.id, action="user.revoke_sessions",
+                    detail={"user_id": target.id}))
+    db.commit()
+    return {"user_id": target.id, "revoked": True}

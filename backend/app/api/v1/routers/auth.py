@@ -172,3 +172,19 @@ def change_password(body: ChangePasswordBody, request: Request, user: User = Dep
         int(getattr(user, "token_version", 0) or 0),
     )
     return {"ok": True, "token": token}
+
+
+class ForgotPasswordBody(BaseModel):
+    email: str
+    code: str
+    new_password: str
+
+
+@router.post("/auth/forgot-password")
+def forgot_password(body: ForgotPasswordBody, db: Session = Depends(get_db)):
+    """忘记密码：用户凭管理员生成的一次性重置码（30 分钟有效）在登录页自助设置新密码。
+
+    公开接口（无需登录）。重置码校验失败统一返回 422，不区分邮箱不存在/码错误/过期。
+    """
+    storage.redeem_password_reset_code(db, body.email, body.code, body.new_password)
+    return {"ok": True}

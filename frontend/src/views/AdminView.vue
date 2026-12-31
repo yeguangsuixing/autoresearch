@@ -10,7 +10,7 @@
       </div>
       <div class="scroll" style="margin-top: 8px">
         <table>
-          <thead><tr><th>企业名称</th><th>成员数</th><th>项目数</th><th>企业管理员</th><th>存储占用</th></tr></thead>
+          <thead><tr><th>企业名称</th><th>成员数</th><th>项目数</th><th>企业管理员</th><th>存储占用</th><th>操作</th></tr></thead>
           <tbody>
             <tr v-for="f in firms" :key="f.id" :data-testid="'firm-row-' + f.id">
               <td>{{ f.name }}</td>
@@ -18,6 +18,9 @@
               <td>{{ f.project_count }}</td>
               <td>{{ f.admin_name }} <small>{{ f.admin_email }}</small></td>
               <td>{{ f.used_gb }} GB</td>
+              <td>
+                <button class="small" :data-testid="'firm-rename-' + f.id" @click="openFirmRename(f)">改名</button>
+              </td>
             </tr>
           </tbody>
         </table>
@@ -61,6 +64,7 @@
                 <div class="row" style="gap: 6px; flex-wrap: wrap">
                   <template v-if="canManage(u)">
                     <button class="small" :data-testid="'reset-pwd-' + u.id" @click="openReset(u)">重置密码</button>
+                    <button class="small" :data-testid="'reset-code-' + u.id" @click="openResetCode(u)">生成重置码</button>
                     <button
                       class="small"
                       :class="{ danger: u.is_active }"
@@ -72,6 +76,11 @@
                       :data-testid="'delete-user-' + u.id"
                       @click="openDelete(u)"
                     >删除</button>
+                    <button
+                      class="small"
+                      :data-testid="'revoke-sessions-' + u.id"
+                      @click="openRevoke(u)"
+                    >吊销会话</button>
                   </template>
                   <small v-else-if="u.id === auth.user?.id" class="muted">当前账号</small>
                 </div>
@@ -165,6 +174,49 @@
             {{ resetSaving ? '重置中…' : '确认重置' }}
           </button>
         </div>
+      </div>
+    </el-dialog>
+
+    <el-dialog v-model="resetCodeOpen" title="生成一次性重置码" width="min(480px, 94vw)" data-testid="reset-code-dialog">
+      <p style="margin-top: 0">为「<b>{{ resetCodeTarget?.name }}</b>」<small class="muted">{{ resetCodeTarget?.email }}</small> 生成一次性重置码：</p>
+      <p v-if="resetCodeResult" class="reset-result" data-testid="reset-code-result">
+        重置码：<code>{{ resetCodeResult }}</code>
+        <button type="button" class="small" data-testid="reset-code-copy" @click="copyResetCode">复制</button>
+      </p>
+      <p v-if="resetCodeError" class="failure-box" role="alert" data-testid="reset-code-error">{{ resetCodeError }}</p>
+      <div class="between" style="margin-top: 12px">
+        <small class="muted">30 分钟内有效、仅可使用一次；用户打开登录页「忘记密码」输码即可自助设置新密码。</small>
+        <div class="row" style="gap: 8px">
+          <button class="small" data-testid="reset-code-close" @click="resetCodeOpen = false">关闭</button>
+          <button class="primary small" data-testid="reset-code-confirm" :disabled="resetCodeSaving" @click="submitResetCode">
+            {{ resetCodeSaving ? '生成中…' : '生成重置码' }}
+          </button>
+        </div>
+      </div>
+    </el-dialog>
+
+    <el-dialog v-model="firmRenameOpen" title="修改企业名称" width="min(420px, 94vw)" data-testid="firm-rename-dialog">
+      <label style="display: block">
+        企业名称
+        <input v-model.trim="firmRenameDraft" data-testid="firm-rename-input" style="width: 100%; margin-top: 6px" />
+      </label>
+      <p v-if="firmRenameError" class="failure-box" role="alert" data-testid="firm-rename-error" style="margin-top: 8px">{{ firmRenameError }}</p>
+      <div class="row" style="justify-content: flex-end; gap: 8px; margin-top: 12px">
+        <button class="small" data-testid="firm-rename-cancel" :disabled="firmRenameSaving" @click="firmRenameOpen = false">取消</button>
+        <button class="small primary" data-testid="firm-rename-save" :disabled="firmRenameSaving" @click="submitFirmRename">
+          {{ firmRenameSaving ? '保存中…' : '保存' }}
+        </button>
+      </div>
+    </el-dialog>
+
+    <el-dialog v-model="revokeOpen" title="吊销全部会话" width="min(420px, 94vw)" data-testid="revoke-sessions-dialog">
+      <p style="margin-top: 0">将强制「<b>{{ revokeTarget?.name }}</b>」<small class="muted">{{ revokeTarget?.email }}</small> 的所有登录会话下线：旧令牌立即失效，需重新登录。</p>
+      <p v-if="revokeError" class="failure-box" role="alert" data-testid="revoke-sessions-error">{{ revokeError }}</p>
+      <div class="row" style="justify-content: flex-end; gap: 8px; margin-top: 12px">
+        <button class="small" data-testid="revoke-sessions-cancel" :disabled="revokeSaving" @click="revokeOpen = false">取消</button>
+        <button class="small danger" data-testid="revoke-sessions-confirm" :disabled="revokeSaving" @click="submitRevoke">
+          {{ revokeSaving ? '处理中…' : '确认吊销' }}
+        </button>
       </div>
     </el-dialog>
 
@@ -282,6 +334,23 @@ const auditFilter = reactive({ action: '' })
 const auditPage = ref(1)
 const auditPageSize = ref(50)
 const auditTotal = ref(0)
+// 一次性重置码
+const resetCodeOpen = ref(false)
+const resetCodeTarget = ref<any>(null)
+const resetCodeResult = ref('')
+const resetCodeError = ref('')
+const resetCodeSaving = ref(false)
+// 企业改名
+const firmRenameOpen = ref(false)
+const firmRenameTarget = ref<any>(null)
+const firmRenameDraft = ref('')
+const firmRenameError = ref('')
+const firmRenameSaving = ref(false)
+// 吊销会话
+const revokeOpen = ref(false)
+const revokeTarget = ref<any>(null)
+const revokeError = ref('')
+const revokeSaving = ref(false)
 
 /** 删除账号时可选的数据接收人：本企业内、启用中、且不是被删者本人。 */
 const deleteReceiverOptions = computed(() => {
@@ -366,6 +435,88 @@ async function copyReset() {
 function openToggle(u: any) {
   toggleTarget.value = u
   toggleOpen.value = true
+}
+
+function openResetCode(u: any) {
+  resetCodeTarget.value = u
+  resetCodeResult.value = ''
+  resetCodeError.value = ''
+  resetCodeOpen.value = true
+}
+
+async function submitResetCode() {
+  if (!resetCodeTarget.value || resetCodeSaving.value) return
+  resetCodeError.value = ''
+  resetCodeSaving.value = true
+  try {
+    const res = await api.post(`/admin/users/${resetCodeTarget.value.id}/reset-code`, {})
+    resetCodeResult.value = String(res?.code || '')
+    ElMessage.success('已生成一次性重置码，请安全告知对方')
+    await load()
+  } catch (e) {
+    resetCodeError.value = errText(e)
+  } finally {
+    resetCodeSaving.value = false
+  }
+}
+
+async function copyResetCode() {
+  try {
+    await navigator.clipboard.writeText(resetCodeResult.value)
+    ElMessage.success('重置码已复制')
+  } catch {
+    ElMessage.warning('复制失败，请手动选择复制')
+  }
+}
+
+function openFirmRename(f: any) {
+  firmRenameTarget.value = f
+  firmRenameDraft.value = String(f?.name || '')
+  firmRenameError.value = ''
+  firmRenameOpen.value = true
+}
+
+async function submitFirmRename() {
+  const target = firmRenameTarget.value
+  if (!target || firmRenameSaving.value) return
+  if (!firmRenameDraft.value) {
+    firmRenameError.value = '企业名称不能为空'
+    return
+  }
+  firmRenameError.value = ''
+  firmRenameSaving.value = true
+  try {
+    await api.patch(`/admin/firms/${target.id}`, { name: firmRenameDraft.value })
+    ElMessage.success('企业名称已更新')
+    firmRenameOpen.value = false
+    await load()
+  } catch (e) {
+    firmRenameError.value = errText(e)
+  } finally {
+    firmRenameSaving.value = false
+  }
+}
+
+function openRevoke(u: any) {
+  revokeTarget.value = u
+  revokeError.value = ''
+  revokeOpen.value = true
+}
+
+async function submitRevoke() {
+  if (!revokeTarget.value || revokeSaving.value) return
+  revokeError.value = ''
+  revokeSaving.value = true
+  try {
+    await api.post(`/admin/users/${revokeTarget.value.id}/revoke-sessions`, {})
+    ElMessage.success('已吊销该账号的全部会话，需重新登录')
+    revokeOpen.value = false
+    await load()
+  } catch (e) {
+    revokeError.value = errText(e)
+  } finally {
+    revokeSaving.value = false
+  }
 }
 
 async function submitToggle() {

@@ -45,6 +45,9 @@ class User(Base):
     failed_login_count = Column(Integer, nullable=False, default=0)
     locked_until = Column(DateTime, nullable=True)
     last_login_at = Column(DateTime, nullable=True)
+    # 忘记密码自助重置：管理员生成的一次性重置码（存哈希）与过期时间；用后即清
+    password_reset_code_hash = Column(String(255), nullable=True)
+    password_reset_expires_at = Column(DateTime, nullable=True)
     created_at = Column(DateTime, default=utcnow)
     firm = relationship("Firm", back_populates="users")
     agent_config = relationship("AgentConfig", uselist=False, back_populates="user", cascade="all, delete-orphan")
