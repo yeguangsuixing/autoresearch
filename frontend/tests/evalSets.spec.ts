@@ -208,4 +208,62 @@ describe('EvalSetsView 评测集与基准', () => {
     await flushPromises()
     expect(wrapper.find('[data-testid="evals-error"]').text()).toContain('服务不可用')
   })
+  it('空列表显示空态文案，不渲染评测集卡片也不显示错误', async () => {
+    vi.mocked(listEvalSets).mockResolvedValue({ items: [] } as any)
+    const wrapper = mountView()
+    await flushPromises()
+
+    expect(wrapper.find('[data-testid="evals-error"]').exists()).toBe(false)
+    const empty = wrapper.find('[data-testid="evals-empty"]')
+    expect(empty.exists()).toBe(true)
+    expect(empty.text()).toBe('暂无评测集，点击「新建评测集」创建。')
+    expect(wrapper.findAll('.eval-card')).toHaveLength(0)
+    expect(listBenchmarks).not.toHaveBeenCalled()
+  })
+
+  it('加载失败后点击搜索重试成功，错误消失并渲染评测集', async () => {
+    vi.mocked(listEvalSets)
+      .mockRejectedValueOnce(new Error('502 网关错误'))
+      .mockResolvedValueOnce({ items: [SET] } as any)
+    const wrapper = mountView()
+    await flushPromises()
+
+    // 失败态：显示错误，且不显示列表
+    expect(listEvalSets).toHaveBeenCalledTimes(1)
+    expect(wrapper.find('[data-testid="evals-error"]').text()).toContain('502 网关错误')
+    expect(wrapper.findAll('.eval-card')).toHaveLength(0)
+
+    // 点击搜索按钮重试：发起第二次请求并渲染数据
+    await wrapper.find('[data-testid="evals-search-btn"]').trigger('click')
+    await flushPromises()
+    expect(listEvalSets).toHaveBeenCalledTimes(2)
+    expect(wrapper.find('[data-testid="evals-error"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="eval-card-3"]').text()).toContain('客服问答评测集')
+  })
+
+  it('基准加载失败时回退为空基准并显示「暂无基准」而不是崩溃', async () => {
+    vi.mocked(listBenchmarks).mockRejectedValue(new Error('基准接口失败'))
+    const wrapper = mountView()
+    await flushPromises()
+
+    expect(wrapper.find('[data-testid="eval-card-3"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="eval-bench-table"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="eval-bench-empty"]').text()).toBe('暂无基准')
+  })
+
+  it('新建评测集保存失败时在弹窗内提示，弹窗不关闭且列表不刷新', async () => {
+    vi.mocked(createEvalSet).mockRejectedValue(new Error('创建失败：名称重复'))
+    const wrapper = mountView()
+    await flushPromises()
+    await wrapper.find('[data-testid="evals-new-btn"]').trigger('click')
+    await wrapper.find('[data-testid="eval-name"]').setValue('重名评测集')
+    await wrapper.find('form').trigger('submit')
+    await flushPromises()
+
+    expect(createEvalSet).toHaveBeenCalledTimes(1)
+    expect(wrapper.find('[data-testid="eval-dialog-error"]').text()).toContain('创建失败：名称重复')
+    expect(wrapper.find('.el-dialog').exists()).toBe(true)
+    expect(listEvalSets).toHaveBeenCalledTimes(1)
+    expect(wrapper.find('[data-testid="eval-save"]').attributes('disabled')).toBeUndefined()
+  })
 })

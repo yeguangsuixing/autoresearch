@@ -150,4 +150,59 @@ describe('EvolutionView', () => {
     expect(pushSpy).toHaveBeenCalledTimes(1)
     expect(pushSpy).toHaveBeenCalledWith('/wiki#evolution')
   })
+  it('加载失败显示错误与重试，点击刷新后恢复数据并清空错误', async () => {
+    // 第一次请求失败，第二次成功（刷新按钮触发 loadProposals）
+    let calls = 0
+    vi.mocked(api.get).mockImplementation((path: string) => {
+      if (path.startsWith('/quality/self-improve/jobs')) return Promise.resolve({ items: JOBS })
+      calls += 1
+      if (calls === 1) return Promise.reject({ detail: '加载提案失败：后端不可用' })
+      return Promise.resolve({ items: PROPOSALS })
+    })
+    const wrapper = mount(EvolutionView)
+    await flushPromises()
+
+    // 失败态：显示错误，且不显示提案列表；不显示空态文案（有 error 时不展示空态）
+    const err = wrapper.find('[data-testid="evolution-error"]')
+    expect(err.text()).toContain('加载提案失败：后端不可用')
+    expect(wrapper.findAll('[data-testid^="proposal-"]').filter((w) => w.attributes('data-testid')?.includes('proposal-1')).length).toBe(0)
+    expect(wrapper.find('[data-testid="evolution-empty"]').exists()).toBe(false)
+
+    // 点击刷新重新请求
+    await wrapper.find('[data-testid="evolution-refresh"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="evolution-error"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="proposal-1"]').text()).toContain('减少用户纠偏')
+  })
+
+  it('空提案列表显示空态文案，不渲染列表也不显示错误', async () => {
+    vi.mocked(api.get).mockImplementation((path: string) => {
+      if (path.startsWith('/quality/self-improve/jobs')) return Promise.resolve({ items: [] })
+      return Promise.resolve({ items: [] })
+    })
+    const wrapper = mount(EvolutionView)
+    await flushPromises()
+
+    expect(wrapper.find('[data-testid="evolution-error"]').exists()).toBe(false)
+    const empty = wrapper.find('[data-testid="evolution-empty"]')
+    expect(empty.exists()).toBe(true)
+    expect(empty.text()).toContain('还没有提案')
+    expect(wrapper.find('.evolution-list').exists()).toBe(false)
+  })
+
+  it('操作失败时显示错误，按钮恢复可用且不显示成功提示', async () => {
+    mockGet()
+    vi.mocked(api.post).mockRejectedValue({ detail: '应用失败：权限不足' })
+    const wrapper = mount(EvolutionView)
+    await flushPromises()
+    const applyBtn = wrapper.find('[data-testid="proposal-1"] [data-testid="proposal-apply"]')
+    await applyBtn.trigger('click')
+    await flushPromises()
+
+    expect(wrapper.find('[data-testid="evolution-error"]').text()).toContain('应用失败：权限不足')
+    expect(wrapper.find('[data-testid="evolution-notice"]').exists()).toBe(false)
+    // busy 结束后按钮恢复可点
+    expect(applyBtn.attributes('disabled')).toBeUndefined()
+    expect(wrapper.find('[data-testid="evolution-busy"]').exists()).toBe(false)
+  })
 })

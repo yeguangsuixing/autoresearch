@@ -98,4 +98,56 @@ describe('QualityView', () => {
     await flushPromises()
     expect(wrapper.find('[data-testid="quality-error"]').text()).toContain('需要管理员权限')
   })
+  it('加载失败显示错误与重试按钮，点击刷新重新请求并渲染数据', async () => {
+    // 第一次失败，之后成功
+    vi.mocked(api.get)
+      .mockRejectedValueOnce({ detail: '服务暂不可用' })
+      .mockResolvedValue(OVERVIEW)
+    const wrapper = mount(QualityView)
+    await flushPromises()
+
+    // 失败态：错误提示 + 无指标卡；刷新按钮可点
+    expect(api.get).toHaveBeenCalledTimes(1)
+    const errorBox = wrapper.find('[data-testid="quality-error"]')
+    expect(errorBox.exists()).toBe(true)
+    expect(errorBox.text()).toContain('服务暂不可用')
+    expect(wrapper.find('[data-testid="quality-cards"]').exists()).toBe(false)
+    const refresh = wrapper.find('[data-testid="quality-refresh"]')
+    expect(refresh.attributes('disabled')).toBeUndefined()
+
+    // 点击刷新：重新请求并渲染数据，错误消失
+    await refresh.trigger('click')
+    await flushPromises()
+    expect(api.get).toHaveBeenCalledTimes(2)
+    expect(api.get).toHaveBeenLastCalledWith('/quality/overview?hours=24')
+    expect(wrapper.find('[data-testid="quality-error"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="quality-metric-turn_error_rate"]').text()).toContain('5.5')
+  })
+
+  it('空数据：无信号/无问题时显示空态文案而不渲染数据行', async () => {
+    const emptyOverview = {
+      ...OVERVIEW,
+      metrics: OVERVIEW.metrics.map((m: any) => ({ ...m, value: null })),
+      top_issues: [],
+      trend: [],
+      event_kinds: [],
+      recent_events: [],
+      llm_avg_ms: null,
+    }
+    vi.mocked(api.get).mockResolvedValue(emptyOverview)
+    const wrapper = mount(QualityView)
+    await flushPromises()
+
+    // 指标值为 null 显示 —，不显示 LLM 平均耗时
+    expect(wrapper.find('[data-testid="quality-metric-stop_rate"]').text()).toContain('—')
+    expect(wrapper.find('[data-testid="quality-llm-avg"]').exists()).toBe(false)
+    // 问题目标空态
+    expect(wrapper.find('[data-testid="quality-top-issue-row"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="quality-top-issues"]').text()).toContain('窗口内没有问题记录')
+    // 最近信号空态
+    expect(wrapper.find('[data-testid="quality-events-table"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="quality-events-empty"]').text()).toBe('暂无质量信号记录')
+    // 趋势空：不渲染任何柱
+    expect(wrapper.findAll('.quality-trend-col')).toHaveLength(0)
+  })
 })

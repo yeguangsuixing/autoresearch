@@ -371,6 +371,50 @@ describe('StorageView 真实磁盘展示', () => {
   })
 })
 
+
+describe('StorageView 加载失败与空数据', () => {
+  it('加载失败弹错误提示，不渲染存储面板；无重试按钮时切换路由重挂载可恢复', async () => {
+    // 第一次失败，第二次成功：模拟路由重进页面后的重新加载
+    vi.mocked(api.get).mockRejectedValueOnce(new Error('存储服务不可用'))
+    const failed = mount(StorageView)
+    await flushPromises()
+    // 失败：data 为 null，只显示加载占位文案，不渲染企业磁盘面板
+    expect(failed.text()).toContain('加载存储信息中')
+    expect(failed.text()).not.toContain('企业磁盘')
+    // 错误通过 ElMessage.error 提示（页面本身无内联错误框）
+    expect(ElMessage.error).toHaveBeenCalledWith('存储服务不可用')
+    failed.unmount()
+
+    // 重新挂载（等价于重进页面）：请求成功后渲染数据
+    vi.mocked(api.get).mockResolvedValue(storagePayload({ simulated: false }))
+    const ok = mount(StorageView)
+    await flushPromises()
+    expect(ok.find('[data-testid="storage-used"]').text()).toBe('500 / 1000 GB')
+    expect(ok.text()).toContain('企业磁盘')
+    ok.unmount()
+  })
+
+  it('无运行环境与清理记录时显示空态文案而不是空表异常', async () => {
+    vi.mocked(api.get).mockImplementation((url: string) => {
+      if (url.startsWith('/storage/history')) return Promise.resolve({ points: [] })
+      return Promise.resolve(storagePayload({ environments: [], events: [] }))
+    })
+    const wrapper = mount(StorageView)
+    await flushPromises()
+    // 环境表显示空态行
+    const envRows = wrapper.find('[data-testid="storage-envs"]').findAll('tbody tr')
+    expect(envRows.some((r) => r.text().includes('尚未配置运行环境'))).toBe(true)
+    // 清理记录空态
+    expect(wrapper.find('[data-testid="storage-events"]').exists()).toBe(false)
+    expect(wrapper.text()).toContain('暂无清理记录')
+    // 保护表空态
+    expect(wrapper.text()).toContain('暂无受保护的复用权重')
+    // 历史无采样时显示提示（jsdom 无 canvas，图表降级不渲染）
+    expect(wrapper.find('[data-testid="storage-history-empty"]').text()).toContain('暂无采样数据')
+    wrapper.unmount()
+  })
+})
+
 /* ---------- ProjectsView ---------- */
 
 const TargetStub = defineComponent({
