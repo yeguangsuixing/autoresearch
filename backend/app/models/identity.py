@@ -38,6 +38,13 @@ class User(Base):
     is_active = Column(Boolean, default=True)
     # 登录令牌版本：写入 JWT 的 ver 声明；修改/重置密码或停用账号时递增，使旧令牌立即失效
     token_version = Column(Integer, nullable=False, default=0)
+    # 首次登录强制改密：管理员创建用户（默认/指定密码）或重置密码后置 True；
+    # 用户下次登录须先改密，改密成功后清零并递增 token_version
+    must_change_password = Column(Boolean, nullable=False, default=False)
+    # 登录失败锁定：连续失败次数与锁定截止时间（UTC）；成功登录或锁定过期后清零
+    failed_login_count = Column(Integer, nullable=False, default=0)
+    locked_until = Column(DateTime, nullable=True)
+    last_login_at = Column(DateTime, nullable=True)
     created_at = Column(DateTime, default=utcnow)
     firm = relationship("Firm", back_populates="users")
     agent_config = relationship("AgentConfig", uselist=False, back_populates="user", cascade="all, delete-orphan")

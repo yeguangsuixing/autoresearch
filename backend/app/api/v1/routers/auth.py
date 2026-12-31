@@ -18,7 +18,7 @@ from app.models import (
     Firm,
     User,
 )
-from app.services import storage
+from app.services import login_security, storage
 
 router = APIRouter()
 
@@ -41,6 +41,8 @@ def _user_dto(db: Session, user: User) -> dict:
         "id": user.id, "name": user.name, "email": user.email, "role": user.role,
         "firm_id": user.firm_id, "firm_name": firm.name if firm else ("平台" if user.role == "platform_admin" else ""),
         "is_admin": user.role == "firm_admin", "is_platform_admin": user.role == "platform_admin",
+        # 首次登录强制改密：前端据此弹改密对话框
+        "must_change_password": bool(getattr(user, "must_change_password", False)),
     }
 
 
@@ -97,8 +99,19 @@ def demo_accounts(request: Request, db: Session = Depends(get_db)):
 def login(body: LoginBody, request: Request, db: Session = Depends(get_db)):
     email = body.email.strip().lower()
     user = db.scalar(select(User).where(User.email == email))
+    if user is not None:
+        # 登录失败锁定：锁定期内直接拒绝（不校验密码，避免继续消耗哈希计算与被试探）
+        try:
+            login_security.ensure_not_locked(user)
+        except HTTPException:
+            db.commit()  # 锁定已过期时 ensure_not_locked 会清零计数，这里落库
+            raise
     if not user or not user.is_active or not verify_password(body.password, user.password_hash):
+        if user is not None:
+            login_security.record_failed_login(db, user)
         raise HTTPException(status_code=401, detail="邮箱或密码错误")
+    # 登录成功：清零失败计数并记录最后登录时间
+    login_security.record_successful_login(db, user)
     settings = request.app.state.settings
     minutes = (
         int(getattr(settings, "remember_token_minutes", 0) or settings.access_token_minutes)
@@ -109,7 +122,8 @@ def login(body: LoginBody, request: Request, db: Session = Depends(get_db)):
         user.id, settings.jwt_secret, minutes,
         int(getattr(user, "token_version", 0) or 0),
     )
-    return {"token": token, "user": _user_dto(db, user)}
+    return {"token": token, "user": _user_dto(db, user),
+            "must_change_password": bool(getattr(user, "must_change_password", False))}
 
 
 @router.get("/auth/me")

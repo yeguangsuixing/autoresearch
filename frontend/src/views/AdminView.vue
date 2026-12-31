@@ -34,7 +34,7 @@
       </div>
       <div class="scroll" style="margin-top: 8px">
         <table>
-          <thead><tr><th>姓名</th><th>邮箱</th><th>企业</th><th>角色</th><th>状态</th><th>操作</th></tr></thead>
+          <thead><tr><th>姓名</th><th>邮箱</th><th>企业</th><th>角色</th><th>状态</th><th>最近登录</th><th>操作</th></tr></thead>
           <tbody>
             <tr v-for="u in users" :key="u.id" :data-testid="'user-row-' + u.id">
               <td>{{ u.name }}</td>
@@ -51,7 +51,12 @@
                   @click="openRoleDialog(u)"
                 >改角色</button>
               </td>
-              <td><span class="tag" :class="u.is_active ? 'run' : 'gray'">{{ u.is_active ? '正常' : '停用' }}</span></td>
+              <td>
+                <span class="tag" :class="u.is_active ? 'run' : 'gray'">{{ u.is_active ? '正常' : '停用' }}</span>
+                <span v-if="u.locked" class="tag fail" :data-testid="'user-locked-' + u.id" :title="'锁定至 ' + u.locked_until">已锁定</span>
+                <span v-if="u.must_change_password" class="tag gray" :data-testid="'user-must-change-' + u.id">待改密</span>
+              </td>
+              <td><span class="muted small" :data-testid="'user-last-login-' + u.id">{{ u.last_login_at || '—' }}</span></td>
               <td>
                 <div class="row" style="gap: 6px; flex-wrap: wrap">
                   <template v-if="canManage(u)">

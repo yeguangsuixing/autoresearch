@@ -1,6 +1,5 @@
 import logging
 import os
-import secrets
 import shutil
 import time
 from datetime import timedelta
@@ -10,7 +9,7 @@ from fastapi import HTTPException
 from sqlalchemy import delete, select, text
 from sqlalchemy.orm import Session
 
-from app.db.base import utcnow
+from app.db.base import local_str, utcnow
 from app.models import (
     AuditLog,
     Checkpoint,
@@ -939,19 +938,23 @@ def list_users(db: Session, user: User) -> list[dict]:
     else:
         raise HTTPException(status_code=403, detail="需要管理员权限")
     firms = {f.id: f.name for f in db.scalars(select(Firm)).all()}
+    now = utcnow()
     return [{
         "id": u.id, "name": u.name, "email": u.email, "role": u.role,
         "firm_id": u.firm_id, "firm_name": firms.get(u.firm_id, "平台"),
         "is_active": u.is_active, "is_admin": u.role in ("firm_admin", "platform_admin"),
+        "must_change_password": bool(getattr(u, "must_change_password", False)),
+        "locked": bool(getattr(u, "locked_until", None) and u.locked_until > now),
+        "locked_until": local_str(u.locked_until) if getattr(u, "locked_until", None) and u.locked_until > now else None,
+        "failed_login_count": int(getattr(u, "failed_login_count", 0) or 0),
+        "last_login_at": local_str(u.last_login_at) if getattr(u, "last_login_at", None) else None,
     } for u in users]
 
 
 def _password_error(password: str) -> str:
-    if len(password) < 6:
-        return "密码至少 6 位"
-    if len(password) > 64:
-        return "密码不能超过 64 位"
-    return ""
+    from app.services.login_security import password_policy_error
+
+    return password_policy_error(password)
 
 
 def change_own_password(db: Session, user: User, old_password: str, new_password: str) -> None:
@@ -968,6 +971,8 @@ def change_own_password(db: Session, user: User, old_password: str, new_password
     user.password_hash = hash_password(str(new_password))
     # 递增令牌版本：修改密码后其他设备/旧令牌立即失效（当前设备由修改接口返回新令牌）
     user.token_version = int(getattr(user, "token_version", 0) or 0) + 1
+    # 改密完成即解除「首次登录强制改密」标记
+    user.must_change_password = False
     db.add(AuditLog(firm_id=user.firm_id, user_id=user.id, action="user.change_password",
                     detail={"user_id": user.id}))
     db.commit()
@@ -993,7 +998,7 @@ def _active_platform_admins(db: Session) -> list[User]:
 
 
 def reset_user_password(db: Session, actor: User, target_id: int, password: str | None = None) -> dict:
-    """管理员重置成员密码；不传新密码时生成一次性临时密码并返回。"""
+    """管理员重置成员密码；不传新密码时生成一次性临时密码并返回。重置后要求首次登录改密。"""
     from app.core.security import hash_password
 
     if actor.role not in ("platform_admin", "firm_admin"):
@@ -1002,13 +1007,20 @@ def reset_user_password(db: Session, actor: User, target_id: int, password: str 
         raise HTTPException(status_code=422, detail="请使用「修改密码」修改自己的密码")
     target = _get_manageable_user(db, actor, target_id)
     generated = not (password or "").strip()
-    new_password = (password or "").strip() or secrets.token_urlsafe(9)
+    from app.services.login_security import generate_temp_password
+
+    new_password = (password or "").strip() or generate_temp_password()
     err = _password_error(new_password)
     if err:
         raise HTTPException(status_code=422, detail=err)
     target.password_hash = hash_password(new_password)
     # 管理员重置密码后旧令牌立即失效
     target.token_version = int(getattr(target, "token_version", 0) or 0) + 1
+    # 管理员重置的密码（含自动生成）视为临时凭据：用户下次登录必须先改密
+    target.must_change_password = True
+    # 重置同时清除登录失败锁定，避免管理员无法为被锁定的账号解锁
+    target.failed_login_count = 0
+    target.locked_until = None
     db.add(AuditLog(
         firm_id=target.firm_id, user_id=actor.id, action="user.reset_password",
         detail={"user_id": target.id, "generated": generated},
@@ -1084,7 +1096,12 @@ def create_user(db: Session, user: User, payload: dict) -> dict:
         role = "member"
     from app.core.security import hash_password
 
-    new_user = User(firm_id=int(firm_id), name=name, email=email, password_hash=hash_password(password), role=role)
+    err = _password_error(password)
+    if err:
+        raise HTTPException(status_code=422, detail=err)
+    new_user = User(firm_id=int(firm_id), name=name, email=email, password_hash=hash_password(password), role=role,
+                    # 管理员代设密码（含默认 orbit123）：首次登录强制改密
+                    must_change_password=True)
     db.add(new_user)
     db.flush()
     db.add(AuditLog(firm_id=int(firm_id), user_id=user.id, action="user.create", detail={"user_id": new_user.id, "role": role}))

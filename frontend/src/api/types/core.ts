@@ -9,6 +9,8 @@ export interface User {
   firm_name: string
   is_admin: boolean
   is_platform_admin: boolean
+  /** 首次登录强制改密（管理员创建/重置密码后为 true） */
+  must_change_password?: boolean
 }
 
 export interface DemoAccount {

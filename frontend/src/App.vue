@@ -363,6 +363,7 @@
   </div>
   <AgentSettings v-model="ui.settingsOpen" />
   <ChangePasswordDialog v-model="pwdOpen" />
+  <ChangePasswordDialog v-model="forcedPwdOpen" :forced="true" />
 </template>
 
 <script setup lang="ts">
@@ -399,6 +400,8 @@ import { setPageTitle } from './utils/pageTitle'
 import { clearTopbarStickyTitle, useTopbarTitle } from './composables/useTopbarTitle'
 
 const pwdOpen = ref(false)
+// 首次登录强制改密：管理员创建账号/重置密码后 must_change_password=true，登录后必须改密
+const forcedPwdOpen = ref(false)
 const topbarRef = ref<HTMLElement | null>(null)
 let topbarObserver: ResizeObserver | null = null
 const route = useRoute()
@@ -1836,6 +1839,16 @@ watch(
       settings.resetLocal()
     }
   },
+)
+
+// 首次登录强制改密：登录/恢复会话后若用户带 must_change_password 标记，强制弹改密对话框（不可关闭）
+watch(
+  () => auth.user?.must_change_password,
+  (must) => {
+    if (must && auth.token) forcedPwdOpen.value = true
+    if (!must) forcedPwdOpen.value = false
+  },
+  { immediate: true },
 )
 
 onBeforeUnmount(() => {
