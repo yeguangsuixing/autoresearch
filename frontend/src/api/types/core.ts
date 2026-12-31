@@ -317,8 +317,10 @@ export interface GoalDetail {
   share: boolean
   /** 协调者 30 分钟自动自检开关（缺省视为开启） */
   selfcheck_enabled?: boolean
-  /** 目标持续优化：达到预设指标后继续优化 */
+  /** 目标持续优化：达到预设指标后继续优化（开关） */
   continue_optimizing?: boolean
+  /** 持续优化当前是否生效：开关开启且目标状态为「研究中」 */
+  continue_optimizing_active?: boolean
   /** 当前最佳是否已满足目标指标与全部测试集条件 */
   target_met?: boolean
   /** 协调者提问（ask_user）超时自动继续的分钟数；0 表示关闭，缺省按 10 处理 */

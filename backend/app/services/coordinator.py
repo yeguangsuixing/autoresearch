@@ -1459,6 +1459,7 @@ def _build_context(
     top_exp = next((e for e in exps if e.serial == goal.top), None) if goal.top else None
     best_tm = top_exp.test_metrics if top_exp is not None else None
     ctx["目标"]["持续优化"] = getattr(goal, "continue_optimizing", None) is True
+    ctx["目标"]["持续优化生效"] = ctx["目标"]["持续优化"] and state == "研究中"
     ctx["目标"]["已达标"] = goal_target_met(goal, goal.best, best_tm)
     return ctx, scopes
 

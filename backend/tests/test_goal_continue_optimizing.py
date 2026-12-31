@@ -244,6 +244,21 @@ def test_optimization_hint_contains_continue_optimizing(client, h_admin1, app):
     g = _new_goal(client, h_admin1, p["id"], [95, 5], [C_WAKE, C_FW], continue_optimizing=True)
     with app.state.session_factory() as db:
         goal = db.get(Goal, g["id"])
+        # 待开始：开关开启但未到研究中，不追加持续优化提示
+        assert optimization_hint(goal) == WAKE_OPTIMIZATION_HINT
+        goal.state = "研究中"
+        assert CONTINUE_OPTIMIZING_HINT in (optimization_hint(goal) or "")
+        # 已暂停 / 已达成 / 已终止：同样不追加
+        for st in ("已暂停", "已达成", "已终止", "干预中", "达标收尾"):
+            goal.state = st
+            assert optimization_hint(goal) == WAKE_OPTIMIZATION_HINT, st
+        db.rollback()
+
+    # 修订目标不继承状态：重新用研究中目标验证 研究中 + 开关 的组合
+    with app.state.session_factory() as db:
+        goal = db.get(Goal, g["id"])
+        goal.state = "研究中"
+        db.commit()
         hint = optimization_hint(goal)
         assert hint is not None
         assert WAKE_OPTIMIZATION_HINT in hint and CONTINUE_OPTIMIZING_HINT in hint
@@ -251,4 +266,70 @@ def test_optimization_hint_contains_continue_optimizing(client, h_admin1, app):
     p2 = _wake_project(client, h_admin1, name="持续优化提示项目2")
     g2 = _new_goal(client, h_admin1, p2["id"], [95, 5], [C_WAKE, C_FW], continue_optimizing=False)
     with app.state.session_factory() as db:
-        assert optimization_hint(db.get(Goal, g2["id"])) == WAKE_OPTIMIZATION_HINT
+        goal2 = db.get(Goal, g2["id"])
+        goal2.state = "研究中"
+        assert optimization_hint(goal2) == WAKE_OPTIMIZATION_HINT
+
+
+def test_continue_optimizing_only_effective_in_researching_state(client, h_admin1, app):
+    """非「研究中」状态不持续优化：已暂停 / 待开始 / 干预中 即使开关开启，达标仍进入达标收尾。"""
+    for state in ("待开始", "已暂停", "干预中"):
+        p = _wake_project(client, h_admin1, name=f"非研究中-{state}")
+        g = _new_goal(client, h_admin1, p["id"], [95, 5], [C_WAKE, C_FW], continue_optimizing=True)
+        _set_baseline(client, g["id"], [86.0, 16.0], state=state)
+        tm_ok = {"唤醒测试集A": {"wake_rate": 96.0}, "误唤醒测试集B": {"false_wake_count": 3}}
+        with app.state.session_factory() as db:
+            goal = db.get(Goal, g["id"])
+            assert sim.continue_optimizing(goal) is False
+            exps: list = []
+            _finish(db, goal, exps, 1, [96.0, 3.0], tm_ok)
+            assert goal.state == "达标收尾", state
+            db.rollback()
+
+
+def test_state_change_toggles_continue_optimizing_effect(client, h_admin1, app):
+    """同一目标：研究中生效保持研究中；暂停后不生效（下一次实验完成仍会达标收尾）。"""
+    p = _wake_project(client, h_admin1, name="状态切换项目")
+    g = _new_goal(client, h_admin1, p["id"], [95, 5], [C_WAKE, C_FW], continue_optimizing=True)
+    _set_baseline(client, g["id"], [86.0, 16.0], state="研究中")
+    tm_ok = {"唤醒测试集A": {"wake_rate": 96.0}, "误唤醒测试集B": {"false_wake_count": 3}}
+    with app.state.session_factory() as db:
+        goal = db.get(Goal, g["id"])
+        assert sim.continue_optimizing(goal) is True
+        exps: list = []
+        _finish(db, goal, exps, 1, [96.0, 3.0], tm_ok)
+        assert goal.state == "研究中"
+        # 暂停目标（非研究中）：持续优化不生效
+        goal.state = "已暂停"
+        db.flush()
+        assert sim.continue_optimizing(goal) is False
+        _finish(db, goal, exps, 2, [97.0, 3.0], tm_ok)
+        assert goal.state == "达标收尾"
+        db.rollback()
+
+
+def test_goal_detail_exposes_continue_optimizing_active(client, h_admin1, app):
+    p = _wake_project(client, h_admin1, name="生效标记项目")
+    g = _new_goal(client, h_admin1, p["id"], [95, 5], [C_WAKE, C_FW], continue_optimizing=True)
+    gid = g["id"]
+    # 待开始：开关开启但未生效
+    d = client.get(f"/api/v1/goals/{gid}", headers=h_admin1).json()
+    assert d["continue_optimizing"] is True
+    assert d["continue_optimizing_active"] is False
+    for state, active in (("研究中", True), ("已暂停", False), ("已达成", False), ("已终止", False), ("干预中", False)):
+        with app.state.session_factory() as db:
+            db.get(Goal, gid).state = state
+            db.commit()
+        d = client.get(f"/api/v1/goals/{gid}", headers=h_admin1).json()
+        assert d["continue_optimizing_active"] is active, state
+
+
+def test_goal_detail_continue_optimizing_active_false_when_switch_off(client, h_admin1, app):
+    p = _wake_project(client, h_admin1, name="关闭标记项目")
+    g = _new_goal(client, h_admin1, p["id"], [95, 5], [C_WAKE, C_FW], continue_optimizing=False)
+    with app.state.session_factory() as db:
+        db.get(Goal, g["id"]).state = "研究中"
+        db.commit()
+    d = client.get(f"/api/v1/goals/{g['id']}", headers=h_admin1).json()
+    assert d["continue_optimizing"] is False
+    assert d["continue_optimizing_active"] is False

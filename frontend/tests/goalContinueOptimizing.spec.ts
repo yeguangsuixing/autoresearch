@@ -163,6 +163,38 @@ describe('目标详情页「目标持续优化」开关', () => {
     expect(wrapper.find('[data-testid="goal-cond-overview-summary"]').text()).not.toContain('持续优化中')
     wrapper.unmount()
   })
+
+  it('非「研究中」状态（已暂停 / 已达成）即使开启且已达标，也不显示「持续优化中」标签与概览后缀', async () => {
+    for (const state of ['已暂停', '已达成', '待开始']) {
+      mockGet(goalDetail({ state, continue_optimizing: true, target_met: true }))
+      const wrapper = mount(ResearchView, { global: { stubs } })
+      await flushPromises()
+      expect(wrapper.find('[data-testid="goal-continue-badge"]').exists()).toBe(false)
+      expect(wrapper.find('[data-testid="goal-cond-overview-summary"]').text()).not.toContain('持续优化中')
+      wrapper.unmount()
+    }
+  })
+
+  it('已暂停且开关开启时，设置面板提示持续优化暂不生效并保持可切换', async () => {
+    mockGet(goalDetail({ state: '已暂停', continue_optimizing: true, target_met: false }))
+    const wrapper = mount(ResearchView, { global: { stubs } })
+    await flushPromises()
+    const hint = wrapper.find('[data-testid="goal-continue-opt-inactive"]')
+    expect(hint.exists()).toBe(true)
+    expect(hint.text()).toContain('研究中')
+    expect(hint.text()).toContain('已暂停')
+    // 已暂停可切换开关（仅 待开始/研究中/已暂停）
+    expect(wrapper.find('[data-testid="goal-continue-opt-toggle"]').attributes('disabled')).toBeUndefined()
+    wrapper.unmount()
+  })
+
+  it('研究中且开关开启时不显示「暂不生效」提示', async () => {
+    mockGet(goalDetail({ state: '研究中', continue_optimizing: true, target_met: false }))
+    const wrapper = mount(ResearchView, { global: { stubs } })
+    await flushPromises()
+    expect(wrapper.find('[data-testid="goal-continue-opt-inactive"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
 })
 
 describe('TargetDialog 目标持续优化勾选项', () => {

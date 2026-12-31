@@ -1803,6 +1803,7 @@ def goal_detail(db: Session, user: User, goal_id: int) -> dict:
         "from_goal_id": goal.from_goal_id,
         "selfcheck_enabled": goal.selfcheck_enabled is not False,
         "continue_optimizing": goal.continue_optimizing is True,
+        "continue_optimizing_active": (goal.continue_optimizing is True and state == "研究中"),
         "target_met": goal_target_met(goal, goal.best, tm_top),
         "ask_timeout_minutes": _ask_timeout_effective(goal),
         "subagent_max_parallel": (
@@ -2176,7 +2177,7 @@ def set_selfcheck(db: Session, user: User, goal_id: int, enabled: bool) -> dict:
 
 
 def set_continue_optimizing(db: Session, user: User, goal_id: int, enabled: bool) -> dict:
-    """开启/关闭目标持续优化：达到预设指标后继续派发；仅待开始 / 研究中 / 已暂停的目标可切换。"""
+    """开启/关闭目标持续优化：仅「研究中」状态生效；待开始 / 研究中 / 已暂停的目标可切换该开关。"""
     goal = get_owned_goal(db, user, goal_id)
     if goal.archived_at is not None:
         raise HTTPException(status_code=409, detail="已归档目标不可修改")
@@ -2198,10 +2199,10 @@ def set_continue_optimizing(db: Session, user: User, goal_id: int, enabled: bool
             firm_id=goal.firm_id,
             state="排队中" if goal.state == "研究中" else "仅记录",
             text=(
-                "所有者开启了「目标持续优化」：达到预设指标后不要进入达标收尾，继续派发实验寻找比预设更好的结果，"
-                "直到所有者手动终止或关闭该选项。"
+                "所有者开启了「目标持续优化」：目标处于研究中时，达到预设指标后不要进入达标收尾，继续派发实验寻找比预设更好的结果，"
+                "直到所有者手动终止或关闭该选项；目标不在研究中时该设置不生效。"
                 if value else
-                "所有者关闭了「目标持续优化」：达到预设指标后将按原规则进入达标收尾并结束研究。"
+                "所有者关闭了「目标持续优化」：目标处于研究中时，达到预设指标后将按原规则进入达标收尾并结束研究。"
             ),
         ))
         db.commit()

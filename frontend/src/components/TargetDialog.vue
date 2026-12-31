@@ -183,14 +183,14 @@
               <small class="muted">{{ executionMode === 'executor' ? '执行者接管训练/评估阶段' : '训练结束后平台自动评估收口' }}</small>
             </span>
           </label>
-          <label class="res-field" title="勾选后，即使达到目标指标与目标条件也不结束研究，继续派发实验追求更好的结果，直到手动终止或关闭该选项">
+          <label class="res-field" title="勾选后，目标处于「研究中」时即使达到目标指标与目标条件也不结束研究，继续派发实验追求更好的结果，直到手动终止或关闭该选项">
             <span class="res-label">目标持续优化</span>
             <span class="res-control">
               <label class="res-check">
                 <input v-model="continueOptimizing" type="checkbox" data-testid="target-continue-optimizing" />
                 <span>达到预设指标后继续优化</span>
               </label>
-              <small class="muted">不勾选：达到目标后自动收尾为「已达成」</small>
+              <small class="muted">仅目标处于「研究中」时生效；不勾选：达到目标后自动收尾为「已达成」</small>
             </span>
           </label>
         </div>

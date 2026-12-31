@@ -156,8 +156,16 @@ def has_baseline(values) -> bool:
 
 
 def continue_optimizing(goal: Goal) -> bool:
-    """目标是否开启了「持续优化」：达到预设指标后不进入达标收尾，继续派发寻找更优结果。"""
-    return getattr(goal, "continue_optimizing", None) is True
+    """目标当前是否「持续优化」生效：仅状态为「研究中」且已开启开关时生效。
+
+    达到预设指标后不进入达标收尾，继续派发寻找更优结果；
+    非「研究中」状态（待开始 / 已暂停 / 干预中 / 达标收尾 / 已达成 / 已终止 / 已修订）
+    不持续优化，达到预设指标时仍按原规则进入达标收尾。
+    """
+    return (
+        getattr(goal, "continue_optimizing", None) is True
+        and getattr(goal, "state", None) == "研究中"
+    )
 
 
 CONTINUE_OPTIMIZING_LOG = "目标已达预设指标（持续优化开启）：继续派发寻找更优结果，不进入达标收尾"

@@ -14,10 +14,10 @@
           {{ goal.project_name }} / {{ goal.name }}
           <span class="em" :class="stateClass(goal.state)">{{ goal.state }}</span>
           <span
-            v-if="goal.continue_optimizing && goal.target_met && ['研究中', '已暂停'].includes(goal.state)"
+            v-if="goal.continue_optimizing && goal.target_met && goal.state === '研究中'"
             class="em goal-continue-badge"
             data-testid="goal-continue-badge"
-            title="已开启「目标持续优化」：达到预设指标后不结束研究，继续派发实验追求更好的结果"
+            title="已开启「目标持续优化」：目标处于研究中，达到预设指标后不结束研究，继续派发实验追求更好的结果"
           >已达标 · 持续优化中</span>
           <button
             v-if="canEditGoal"

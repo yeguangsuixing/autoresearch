@@ -23,7 +23,8 @@
       <div>
         <strong>◈ 目标持续优化</strong>
         <div class="muted" style="margin-top: 4px">
-          开启后，即使已达到预设指标与目标条件也不结束研究，继续派发实验追求更好的结果，直到手动终止或关闭此选项；关闭后达到预设指标会按原规则进入达标收尾并结束。
+          仅「研究中」的目标生效：开启后，即使已达到预设指标与目标条件也不结束研究，继续派发实验追求更好的结果，直到手动终止或关闭此选项；关闭后（或目标不在研究中）达到预设指标会按原规则进入达标收尾并结束。
+          <template v-if="continueOptimizingOn && goal.state !== '研究中'">当前状态「{{ goal.state }}」，持续优化暂不生效。</template>
           <template v-if="goal.target_met">当前最佳<b data-testid="goal-continue-opt-target-met">已达标</b>。</template>
         </div>
       </div>
@@ -38,6 +39,7 @@
       >{{ continueOptimizingOn ? '已开启' : '已关闭' }}</button>
     </div>
     <p v-if="!continueOptimizingEditable" class="muted" data-testid="goal-continue-opt-readonly" style="margin-top: 6px">目标当前状态不可修改该选项（仅待开始 / 研究中 / 已暂停可切换）。</p>
+    <p v-else-if="continueOptimizingOn && !continueOptimizingActive" class="muted" data-testid="goal-continue-opt-inactive" style="margin-top: 6px">持续优化仅在目标状态为「研究中」时生效，当前状态「{{ goal.state }}」下不会持续优化。</p>
     <p v-if="continueOptimizingError" class="failure-box" role="alert" data-testid="goal-continue-opt-error" style="margin-top: 8px">{{ continueOptimizingError }}</p>
   </section>
 
@@ -247,6 +249,8 @@ const CONTINUE_OPT_EDITABLE_STATES = ['待开始', '研究中', '已暂停']
 const continueOptimizingSaving = ref(false)
 const continueOptimizingError = ref('')
 const continueOptimizingOn = computed(() => props.goal?.continue_optimizing === true)
+/** 持续优化仅在「研究中」生效：非研究中的目标即使开关为开启也不执行持续优化 */
+const continueOptimizingActive = computed(() => continueOptimizingOn.value && props.goal?.state === '研究中')
 const continueOptimizingEditable = computed(() => {
   const g = props.goal
   return !!g && !g.archived && CONTINUE_OPT_EDITABLE_STATES.includes(g.state)
