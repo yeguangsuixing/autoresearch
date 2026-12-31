@@ -1,5 +1,6 @@
 // 实验报告页的生命周期进度图：已完成 / 失败 / 运行中 / 各阶段当前步骤的颜色与文案。
 import { mount } from '@vue/test-utils'
+import { nextTick } from 'vue'
 import { describe, expect, it } from 'vitest'
 import ExperimentLifecycle from '../src/components/ExperimentLifecycle.vue'
 
@@ -152,5 +153,20 @@ describe('ExperimentLifecycle 实验生命周期进度图', () => {
     const w = mountLifecycle(r)
     expect(w.attributes('data-outcome')).toBe('failed')
     expect(tones(w)).toEqual(['done', 'done', 'done', 'done', 'failed', 'pending', 'pending'])
+  })
+})
+
+// ExperimentLifecycle 是纯展示组件（无弹窗、无键盘交互、无 Escape 处理），
+// 此处补充键盘事件不产生副作用的守护：组件不应因 keydown 改变任何渲染状态。
+describe('ExperimentLifecycle 键盘事件无副作用', () => {
+  it('任意 keydown（含 Escape）不改变生命周期步数与 data-outcome', async () => {
+    const w = mountLifecycle(report({ header: { live: false, benchmark: '当前最佳方案' } }))
+    const before = tones(w)
+    const outcomeBefore = w.attributes('data-outcome')
+    await w.find('[data-testid="report-lifecycle"]').trigger('keydown', { key: 'Escape' })
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
+    await nextTick()
+    expect(tones(w)).toEqual(before)
+    expect(w.attributes('data-outcome')).toBe(outcomeBefore)
   })
 })

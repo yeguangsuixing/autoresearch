@@ -7,15 +7,7 @@ vi.mock('../src/api/client', async () => (await import('./helpers/mockApiClient'
 import { api } from '../src/api/client'
 import ExperimentOpsDialog from '../src/components/ExperimentOpsDialog.vue'
 
-const ElDialogStub = defineComponent({
-  name: 'ElDialog',
-  props: { modelValue: Boolean, title: String },
-  emits: ['update:modelValue'],
-  setup(props, { slots }) {
-    return () =>
-      props.modelValue ? h('div', { class: 'el-dialog' }, [slots.default ? slots.default() : null]) : null
-  },
-})
+import { ElDialogStub } from './helpers/elDialogStub'
 
 const OPS = {
   experiment: { serial: 811, state: '已完成', progress: 100, device: 'CPU', slot: 1 },
@@ -221,5 +213,23 @@ describe('ExperimentOpsDialog step checkpoint', () => {
     expect(box.text()).toContain('step-000500.pt')
     expect(box.text()).toContain('step 500')
     expect(wrapper.text()).toContain('step 500/5000（10%）')
+  })
+})
+
+describe('ExperimentOpsDialog Esc 关闭', () => {
+  it('el-dialog 收到 Escape 后触发 update:modelValue(false)', async () => {
+    vi.mocked(api.get).mockResolvedValue(OPS as any)
+    const wrapper = mount(ExperimentOpsDialog, {
+      props: { modelValue: false, experimentId: 2607, serial: 811 },
+      global: { stubs: { 'el-dialog': ElDialogStub } },
+    })
+    wrappers.push(wrapper)
+    await wrapper.setProps({ modelValue: true })
+    await flushPromises()
+    const dialog = wrapper.find('.el-dialog')
+    expect(dialog.exists()).toBe(true)
+    await dialog.trigger('keydown', { key: 'Escape' })
+    await flushPromises()
+    expect(wrapper.emitted('update:modelValue')?.[0]).toEqual([false])
   })
 })

@@ -34,6 +34,56 @@ describe('api client', () => {
     expect(sessionStorage.getItem('orbit_token_session')).toBeNull()
   })
 
+  it('后端返回 401 时清理令牌并广播 orbit:unauthorized（仅一次）', async () => {
+    setToken('expired-token', { remember: true })
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: false,
+      status: 401,
+      statusText: 'Unauthorized',
+      headers: { get: () => 'application/json' },
+      json: async () => ({ detail: 'TOKEN_EXPIRED' }),
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    let unauthorizedCount = 0
+    const onUnauthorized = () => { unauthorizedCount += 1 }
+    window.addEventListener('orbit:unauthorized', onUnauthorized)
+    try {
+      await expect(api.get('/healthz')).rejects.toMatchObject({ status: 401 })
+      expect(getToken()).toBe('')
+      expect(localStorage.getItem('orbit_token')).toBeNull()
+      expect(sessionStorage.getItem('orbit_token_session')).toBeNull()
+      expect(unauthorizedCount).toBe(1)
+    } finally {
+      window.removeEventListener('orbit:unauthorized', onUnauthorized)
+    }
+  })
+
+  // 缺口记录：request 对每个 401 响应都广播一次 orbit:unauthorized，没有并发去重；
+  // 三个并发 401 会触发 3 次事件。App.vue 的 onUnauthorized 未做防抖，理论上会重复执行登出。
+  // 此处按当前实现断言真实行为（令牌清理与事件次数），待后端/前端补去重后收紧为 toBe(1)。
+  it('多个并发请求同时 401 时请求各自失败、令牌被清理，事件按实现逐次广播（无去重）', async () => {
+    setToken('expired-token', { remember: true })
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: false,
+      status: 401,
+      statusText: 'Unauthorized',
+      headers: { get: () => 'application/json' },
+      json: async () => ({ detail: 'TOKEN_EXPIRED' }),
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    let unauthorizedCount = 0
+    const onUnauthorized = () => { unauthorizedCount += 1 }
+    window.addEventListener('orbit:unauthorized', onUnauthorized)
+    try {
+      const results = await Promise.allSettled([api.get('/healthz'), api.get('/healthz'), api.get('/healthz')])
+      expect(results.every((r) => r.status === 'rejected')).toBe(true)
+      expect(getToken()).toBe('')
+      expect(unauthorizedCount).toBe(3)
+    } finally {
+      window.removeEventListener('orbit:unauthorized', onUnauthorized)
+    }
+  })
+
   it('stores token and sends bearer header', async () => {
     setToken('abc')
     expect(getToken()).toBe('abc')

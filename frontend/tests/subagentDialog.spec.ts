@@ -8,20 +8,7 @@ vi.mock('../src/api/client', async () => (await import('./helpers/mockApiClient'
 import { api } from '../src/api/client'
 import SubagentDialog from '../src/components/SubagentDialog.vue'
 
-const ElDialogStub = defineComponent({
-  name: 'ElDialog',
-  props: { modelValue: Boolean, title: String },
-  emits: ['update:modelValue'],
-  setup(props, { slots }) {
-    return () =>
-      props.modelValue
-        ? h('div', { class: 'el-dialog' }, [
-            h('h3', { 'data-testid': 'dialog-title' }, props.title || ''),
-            slots.default ? slots.default() : null,
-          ])
-        : null
-  },
-})
+import { ElDialogStub } from './helpers/elDialogStub'
 
 function makeSubagent(overrides: Partial<Subagent> = {}): Subagent {
   return {
@@ -501,5 +488,18 @@ describe('SubagentDialog 停止', () => {
     await flushPromises()
     expect(api.get).not.toHaveBeenCalled()
     expect(wrapper.find('[data-testid="subagent-dialog"]').exists()).toBe(false)
+  })
+})
+
+describe('SubagentDialog Esc 关闭', () => {
+  it('el-dialog 收到 Escape 后触发 update:modelValue(false)', async () => {
+    mockDetail(makeSubagent(), eventsRes([], 'done'))
+    const wrapper = mountDialog()
+    await flushPromises()
+    const dialog = wrapper.find('.el-dialog')
+    expect(dialog.exists()).toBe(true)
+    await dialog.trigger('keydown', { key: 'Escape' })
+    await flushPromises()
+    expect(wrapper.emitted('update:modelValue')?.[0]).toEqual([false])
   })
 })
