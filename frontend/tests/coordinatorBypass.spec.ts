@@ -301,4 +301,69 @@ describe('协调者旁路提问侧边栏', () => {
     expect(panel.find('[data-testid="goal-chat-bypass-context-truncated"]').text()).toContain('已省略较早 5 条')
     wrapper.unmount()
   })
+
+  it('旁路输入框 Ctrl+Enter 与 Meta+Enter 发送，普通 Enter 不发送', async () => {
+    const mainMessages = [
+      { id: 10, role: 'user', content: '主对话第一问', status: 'sent', created_at: '2026-12-26 10:00:00' },
+      { id: 11, role: 'assistant', content: '主对话第一答', status: 'sent', created_at: '2026-12-26 10:01:00' },
+    ]
+    let byThread: any = { thread: null, messages: [] }
+    vi.mocked(api.get).mockImplementation((url: string) => {
+      if (url.startsWith('/goals/4/coordinator/messages')) return Promise.resolve(history(mainMessages))
+      if (url.startsWith('/goals/4/coordinator/summary')) {
+        return Promise.resolve({ has_summary: false, summary: '', covered_id: null, model: '', updated_at: null, summary_tokens: 0 })
+      }
+      if (url.startsWith('/goals/4/coordinator/bypass-threads?')) return Promise.resolve(JSON.parse(JSON.stringify(byThread)))
+      if (url === '/goals/4/coordinator/bypass-threads/55') return Promise.resolve(JSON.parse(JSON.stringify(byThread)))
+      return Promise.reject(new Error('unexpected ' + url))
+    })
+
+    const calls: { path: string; body: any }[] = []
+    vi.mocked(streamRequest).mockImplementation(((path: string, body: any, cb: (ev: any) => void) => {
+      calls.push({ path, body })
+      byThread = {
+        thread: { id: 55, anchor_message_id: 11, context_message_count: 2, generating: false },
+        messages: [
+          { id: 101, role: 'user', content: body.text, status: 'sent', created_at: '' },
+          { id: 102, role: 'assistant', content: '旁路回答', reasoning: '', status: 'done', created_at: '' },
+        ],
+      }
+      cb({ type: 'done', message: { id: 102, role: 'assistant', content: '旁路回答', reasoning: '', status: 'done', created_at: '' } })
+      return Promise.resolve()
+    }) as any)
+
+    const wrapper = mount(CoordinatorChatPanel, {
+      props: { goalId: 4, sessionId: 1, projectId: 7, sessionTitle: '与协调者对话', isDefault: false, goalMine: true },
+      global: { stubs },
+    })
+    await flushPromises()
+    await wrapper.findAll('[data-testid="goal-chat-bypass-ask"]')[1].trigger('click')
+    await flushPromises()
+
+    const panel = wrapper.find('[data-testid="goal-chat-bypass-panel"]')
+    const input = panel.find('[data-testid="goal-chat-bypass-input"]')
+
+    // 普通 Enter 不触发发送
+    await input.setValue('普通回车不应发送')
+    await input.trigger('keydown', { key: 'Enter' })
+    await flushPromises()
+    expect(calls).toHaveLength(0)
+
+    // Ctrl+Enter 发送
+    await input.setValue('Ctrl 回车发送')
+    await input.trigger('keydown', { key: 'Enter', ctrlKey: true })
+    await flushPromises()
+    expect(calls).toHaveLength(1)
+    expect(calls[0].path).toBe('/goals/4/coordinator/bypass-threads')
+    expect(calls[0].body).toMatchObject({ anchor_message_id: 11, text: 'Ctrl 回车发送' })
+
+    // Meta+Enter 发送（第二轮）
+    await input.setValue('Meta 回车发送')
+    await input.trigger('keydown', { key: 'Enter', metaKey: true })
+    await flushPromises()
+    expect(calls).toHaveLength(2)
+    expect(calls[1].path).toBe('/goals/4/coordinator/bypass-threads/55/messages/stream')
+    expect(calls[1].body).toEqual({ text: 'Meta 回车发送' })
+    wrapper.unmount()
+  })
 })

@@ -397,6 +397,47 @@ describe('OpsView 后台活动审计', () => {
     expect(wrapper.find('[data-testid="ops-next"]').attributes('disabled')).toBeDefined()
     wrapper.unmount()
   })
+
+  it('自动刷新在筛选请求在途时再次触发，旧筛选响应晚到不覆盖最新筛选结果', async () => {
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'setTimeout', 'clearTimeout'] })
+    mockGet((path) => (path.startsWith('/ops/events') ? eventList({ total: 120, offset: 0 }) : {}))
+    const wrapper = mountOps()
+    await flushPromises()
+    expect(eventCalls()).toHaveLength(1)
+
+    // 开启自动刷新
+    await wrapper.find('[data-testid="ops-auto-refresh"]').setValue(true)
+
+    // 第一次筛选请求挂起（模拟慢响应），随后自动刷新触发第二次请求
+    let resolveSlow: (v: any) => void = () => {}
+    const slow = new Promise((resolve) => { resolveSlow = resolve })
+    let seq = 0
+    mockGet((path) => {
+      if (!path.startsWith('/ops/events')) return {}
+      seq += 1
+      if (seq === 1) return slow
+      return eventList({ items: [eventItem({ id: 77, summary: '自动刷新后的新结果' })], total: 1 })
+    })
+
+    await wrapper.find('[data-testid="ops-filter-q"]').setValue('条件一')
+    await wrapper.find('[data-testid="ops-search"]').trigger('click')
+    expect(seq).toBe(1)
+    expect(queryOf(lastEventUrl())).toMatchObject({ q: '条件一', offset: '0' })
+
+    // 15 秒后自动刷新触发，基于当前筛选条件重新请求并返回
+    vi.advanceTimersByTime(15000)
+    await flushPromises()
+    expect(seq).toBe(2)
+    expect(queryOf(lastEventUrl())).toMatchObject({ q: '条件一', offset: '0' })
+    expect(wrapper.find('[data-testid="ops-events-table"]').text()).toContain('自动刷新后的新结果')
+
+    // 旧的慢响应晚到，不应覆盖自动刷新得到的新结果
+    resolveSlow(eventList({ items: [eventItem({ id: 55, summary: '过期旧结果' })], total: 120 }))
+    await flushPromises()
+    expect(wrapper.find('[data-testid="ops-events-table"]').text()).toContain('自动刷新后的新结果')
+    expect(wrapper.find('[data-testid="ops-events-table"]').text()).not.toContain('过期旧结果')
+    wrapper.unmount()
+  })
 })
 
 describe('OpsView 运维概览', () => {
