@@ -165,7 +165,7 @@
           >{{ chatNewSessionBusy ? '新建中…' : '新建会话' }}</button>
         </div>
       </div>
-      <div v-if="chatSessionsError && chatSessionsLoaded" class="failure-box" role="alert" data-testid="goal-chat-sessions-error" style="margin-bottom: 10px">
+      <div v-if="chatSessionsError" class="failure-box" role="alert" data-testid="goal-chat-sessions-error" style="margin-bottom: 10px">
         <span>会话列表加载失败：{{ chatSessionsError }}</span>
         <button type="button" class="small" data-testid="goal-chat-sessions-reload" :disabled="chatSessionsLoading" @click="loadChatSessions({ force: true })">
           {{ chatSessionsLoading ? '加载中…' : '重新加载' }}

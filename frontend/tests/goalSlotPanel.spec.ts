@@ -407,4 +407,75 @@ describe('GoalSlotPanel', () => {
     expect(wrapper.find('[data-testid="goal-gpus-per-experiment"]').exists()).toBe(true)
     expect(wrapper.emitted('change-execution-mode')).toBeUndefined()
   })
+
+  it('freezingSlot/unfreezingSlot 进行中时冻结/解冻按钮禁用且点击不 emit；请求结束后恢复可点并再次 emit', async () => {
+    const wrapper = render({ n: 3, slots: ['GPU 0', 'GPU 1', 'GPU 0'], held: [2] }, { canAdjust: false })
+    const freezeBtn = wrapper.find('[data-testid="freeze-slot-1"]')
+    const unfreezeBtn = wrapper.find('[data-testid="unfreeze-slot-2"]')
+    expect(freezeBtn.exists()).toBe(true)
+    expect(unfreezeBtn.exists()).toBe(true)
+
+    // 请求进行中：对应按钮禁用，点击不再 emit
+    await wrapper.setProps({ freezingSlot: 1, unfreezingSlot: 2 })
+    expect(freezeBtn.attributes('disabled')).toBeDefined()
+    expect(freezeBtn.text()).toBe('冻结中…')
+    expect(unfreezeBtn.attributes('disabled')).toBeDefined()
+    expect(unfreezeBtn.text()).toBe('解冻中…')
+    await freezeBtn.trigger('click')
+    await unfreezeBtn.trigger('click')
+    expect(wrapper.emitted('freeze')).toBeUndefined()
+    expect(wrapper.emitted('unfreeze')).toBeUndefined()
+
+    // 请求结束（父级清空 freezingSlot/unfreezingSlot）：按钮恢复可点
+    await wrapper.setProps({ freezingSlot: null, unfreezingSlot: null })
+    expect(freezeBtn.attributes('disabled')).toBeUndefined()
+    expect(freezeBtn.text()).toBe('冻结')
+    expect(unfreezeBtn.attributes('disabled')).toBeUndefined()
+    expect(unfreezeBtn.text()).toBe('解冻')
+    await freezeBtn.trigger('click')
+    await unfreezeBtn.trigger('click')
+    expect(wrapper.emitted('freeze')?.[0]).toEqual([1])
+    expect(wrapper.emitted('unfreeze')?.[0]).toEqual([2])
+    wrapper.unmount()
+  })
+
+  it('冻结请求失败后（freezingSlot 清空）按钮恢复可点并再次 emit；组件自身不提示错误', async () => {
+    const wrapper = render({ n: 3, slots: ['GPU 0', 'GPU 1', 'GPU 0'], held: [] })
+    const freezeBtn = wrapper.find('[data-testid="freeze-slot-1"]')
+    expect(freezeBtn.text()).toBe('冻结')
+
+    // 父级发起冻结：props 进入进行中态，按钮禁用
+    await wrapper.setProps({ freezingSlot: 1 })
+    expect(freezeBtn.attributes('disabled')).toBeDefined()
+    await freezeBtn.trigger('click')
+    expect(wrapper.emitted('freeze')).toBeUndefined()
+
+    // 失败后父级清空 freezingSlot：按钮恢复可点，文案回到「冻结」
+    await wrapper.setProps({ freezingSlot: null })
+    expect(freezeBtn.attributes('disabled')).toBeUndefined()
+    expect(freezeBtn.text()).toBe('冻结')
+    // 组件自身不弹错误提示（失败由父级 ResearchView 负责 ElMessage.error）
+    expect(ElMessage.error).not.toHaveBeenCalled()
+    expect(ElMessage.warning).not.toHaveBeenCalled()
+    await freezeBtn.trigger('click')
+    expect(wrapper.emitted('freeze')?.[0]).toEqual([1])
+  })
+
+  it('解冻进行中显示「解冻中…」且禁用，失败清空 unfreezingSlot 后恢复「解冻」并可再次 emit', async () => {
+    const wrapper = render({ held: [2] }, { canAdjust: false })
+    const unfreezeBtn = wrapper.find('[data-testid="unfreeze-slot-2"]')
+    expect(unfreezeBtn.text()).toBe('解冻')
+
+    await wrapper.setProps({ unfreezingSlot: 2 })
+    expect(unfreezeBtn.attributes('disabled')).toBeDefined()
+    expect(unfreezeBtn.text()).toBe('解冻中…')
+    await unfreezeBtn.trigger('click')
+    expect(wrapper.emitted('unfreeze')).toBeUndefined()
+
+    await wrapper.setProps({ unfreezingSlot: null })
+    expect(unfreezeBtn.attributes('disabled')).toBeUndefined()
+    expect(unfreezeBtn.text()).toBe('解冻')
+    await unfreezeBtn.trigger('click')
+    expect(wrapper.emitted('unfreeze')?.[0]).toEqual([2])
+  })
 })

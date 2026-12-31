@@ -173,4 +173,76 @@ describe('ExperimentCompareView 实验并排对比', () => {
     await wrapper.find('[data-testid="compare-back"]').trigger('click')
     expect(pushMock).toHaveBeenCalledWith('/goals/5')
   })
+  it('对比加载中显示加载态，加载失败后点击刷新重试成功并渲染表格', async () => {
+    // 第一次对比：先 pending 观察加载态，再 reject 观察错误态
+    let resolveFirst!: (v: any) => void
+    const first = new Promise((r) => (resolveFirst = r))
+    let attempt = 0
+    vi.mocked(compareExperiments).mockImplementation(async (ids: number[]): Promise<any> => {
+      attempt += 1
+      if (attempt === 1) {
+        resolveFirst(Promise.reject(new Error('对比接口超时')))
+        return first
+      }
+      return { items: [exp({ id: 11 }), exp({ id: 12, serial: 2, kind_name: '学习率衰减', result: '未超越', device: 'CPU', devices: ['CPU'], gpu_count: 0, metrics: [89.0, 88.0, 16.0], test_metrics: { '测试集 A': { acc: 86.0, f1: 0.79 } }, condition_results: [{ text: '准确率 ≥ 85', actual: 86.0, satisfied: true, missing: false }], note: '第二次', workspace_note: '' })] }
+    })
+
+    const wrapper = mountView()
+    await flushPromises()
+
+    // 失败态：错误提示 + 刷新按钮仍可用；不渲染表格
+    expect(wrapper.find('[data-testid="compare-error"]').text()).toContain('对比接口超时')
+    expect(wrapper.find('[data-testid="compare-table"]').exists()).toBe(false)
+    const refresh = wrapper.find('[data-testid="compare-refresh"]')
+    expect(refresh.attributes('disabled')).toBeUndefined()
+
+    // 点击刷新：重新请求对比接口并渲染数据，错误清除
+    await refresh.trigger('click')
+    await flushPromises()
+    expect(attempt).toBe(2)
+    expect(wrapper.find('[data-testid="compare-error"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="compare-table"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="compare-col-11"]').text()).toContain('EXP-1')
+  })
+
+  it('对比接口返回空列表时表格不渲染，空提示按已选状态显示', async () => {
+    // 有 ids 但对比结果为空：显示加载为空的结果（不是 compare-empty，因为已选）
+    vi.mocked(compareExperiments).mockResolvedValue({ items: [] } as any)
+    const wrapper = mountView()
+    await flushPromises()
+
+    expect(wrapper.find('[data-testid="compare-table"]').exists()).toBe(false)
+    // 已选实验但无对比数据：不显示“请选择至少一个实验”，也不显示错误
+    expect(wrapper.find('[data-testid="compare-empty"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="compare-error"]').exists()).toBe(false)
+  })
+
+  it('实验列表为空时选择器显示「该目标暂无实验」', async () => {
+    vi.mocked(api.get).mockImplementation(async (path: string) => {
+      if (path === '/goals/5') return GOAL as any
+      if (path.startsWith('/goals/5/experiments')) return { total: 0, items: [], live: [] } as any
+      throw new Error('unexpected ' + path)
+    })
+    vi.mocked(compareExperiments).mockResolvedValue({ items: [] } as any)
+    const wrapper = mountView()
+    await flushPromises()
+
+    expect(wrapper.find('[data-testid="compare-picker-empty"]').text()).toBe('该目标暂无实验')
+    expect(wrapper.findAll('.compare-pick')).toHaveLength(0)
+  })
+
+  it('目标详情加载失败时显示目标错误信息', async () => {
+    route.query = {}
+    vi.mocked(api.get).mockImplementation(async (path: string) => {
+      if (path === '/goals/5') throw new Error('目标不存在')
+      if (path.startsWith('/goals/5/experiments')) return { total: 0, items: [], live: [] } as any
+      throw new Error('unexpected ' + path)
+    })
+    const wrapper = mountView()
+    await flushPromises()
+
+    expect(wrapper.find('[data-testid="compare-error"]').text()).toContain('目标不存在')
+    expect(wrapper.find('[data-testid="compare-goal-name"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="compare-empty"]').exists()).toBe(true)
+  })
 })

@@ -577,4 +577,40 @@ describe('目标详情页协调者对话多会话', () => {
     expect(again.find('[data-testid="goal-chat-session"]').exists()).toBe(true)
     again.unmount()
   })
+
+  it('会话列表加载失败显示错误与重新加载按钮，点击后恢复列表且不残留占位会话', async () => {
+    let fail = true
+    const real = [defaultSession({ message_count: 2 })]
+    vi.mocked(api.get).mockImplementation((url: string) => {
+      if (url === '/goals/4') return Promise.resolve(goalDetail())
+      if (url.startsWith('/goals/4/graph')) return Promise.resolve(graphData())
+      if (url === '/goals/4/coordinator/sessions') {
+        if (fail) return Promise.reject(new Error('会话服务 503'))
+        return Promise.resolve({ sessions: real.slice(), active: {} })
+      }
+      if (url.startsWith('/goals/4/coordinator/messages')) return Promise.resolve({ messages: [], notices: [], agent_ready: true })
+      if (url === '/projects/7') return Promise.resolve({ id: 7, base_metrics: [] })
+      return Promise.reject(new Error('unexpected ' + url))
+    })
+    const wrapper = await mountView()
+    await flushPromises()
+
+    // 失败态：显示错误与「重新加载」按钮；失败时仍保证默认会话占位可用
+    const errBox = wrapper.find('[data-testid="goal-chat-sessions-error"]')
+    expect(errBox.exists()).toBe(true)
+    expect(errBox.text()).toContain('会话列表加载失败：会话服务 503')
+    const reload = wrapper.find('[data-testid="goal-chat-sessions-reload"]')
+    expect(reload.exists()).toBe(true)
+    expect(reload.text()).toBe('重新加载')
+    expect(wrapper.findAll('[data-testid="goal-chat-session"]')).toHaveLength(1)
+
+    // 点击重新加载：请求成功后错误消失、列表渲染真实会话
+    fail = false
+    await reload.trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="goal-chat-sessions-error"]').exists()).toBe(false)
+    expect(wrapper.findAll('[data-testid="goal-chat-session"]')).toHaveLength(1)
+    expect(wrapper.find('[data-testid="goal-chat-session"]').text()).toContain('与协调者对话')
+    wrapper.unmount()
+  })
 })
