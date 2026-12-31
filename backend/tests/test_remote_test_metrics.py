@@ -137,24 +137,24 @@ def test_exit_metrics_wake_asr_and_legacy(client, h_admin1, app):
         values, missing, tm = remote_exec._exit_metrics(goal.project, goal, exp3)
         assert values == [] and missing == ["唤醒率 %", "误唤醒次数"] and tm is None
 
-    # ASR：各测试集 WER / CER / RTF 聚合（WER/CER 按词数加权，未提供权重时算术平均）
+    # ASR：各测试集 WER / CER / RTF / EER / minDCF / FA Rate 聚合（WER/CER 按词数加权，未提供权重时算术平均）
     a = create_project(client, h_admin1, name="ASR 真实项目", task="ASR 语音识别", tests=[])
     r = client.post(f"/api/v1/projects/{a['id']}/tests", headers=h_admin1, json={"name": "测试集2", "path": "/data/test2"})
     assert r.status_code == 200, r.text
-    ag = _goal(client, h_admin1, a["id"], [10, None, None], [], tests=[["基准测试集", "/data/test"], ["测试集2", "/data/test2"]])
+    ag = _goal(client, h_admin1, a["id"], [10, None, None, None, None, None], [], tests=[["基准测试集", "/data/test"], ["测试集2", "/data/test2"]])
     with app.state.session_factory() as db:
         goal = db.get(Goal, ag["id"])
         exp = _exp(goal, 1)
         exp.remote_metrics = {
             "latest": {},
             "test_latest": {
-                "基准测试集": {"wer": 5.2, "cer": 2.1, "rtf": 0.42},
-                "测试集2": {"wer": 4.8, "cer": 2.3, "rtf": 0.38},
+                "基准测试集": {"wer": 5.2, "cer": 2.1, "rtf": 0.42, "eer": 6.5, "min_dcf": 0.1000, "fa_rate": 2.5},
+                "测试集2": {"wer": 4.8, "cer": 2.3, "rtf": 0.38, "eer": 6.0, "min_dcf": 0.0900, "fa_rate": 2.2},
             },
         }
         values, missing, tm = remote_exec._exit_metrics(goal.project, goal, exp)
-        assert values == [5.0, 2.2, 0.4] and missing == []
-        assert tm["基准测试集"] == {"wer": 5.2, "cer": 2.1, "rtf": 0.42}
+        assert values == [5.0, 2.2, 0.4, 6.25, 0.095, 2.35] and missing == []
+        assert tm["基准测试集"] == {"wer": 5.2, "cer": 2.1, "rtf": 0.42, "eer": 6.5, "min_dcf": 0.1, "fa_rate": 2.5}
 
     # legacy 3 指标：仍从 latest 按指标名取值，test_metrics 为 None
     legacy = create_project(client, h_admin1, name="旧指标项目")

@@ -263,15 +263,15 @@ def test_metric_names_goal_snapshots_two_and_three_and_fallback():
         config_version_id=8, project=asr_proj,
         config_version=SimpleNamespace(task_type="asr", metric_names=["WER %"]),
     )
-    assert sim.metric_names(asr_fallback) == ["WER %", "CER %", "RTF"]
+    assert sim.metric_names(asr_fallback) == ["WER %", "CER %", "RTF", "EER %", "最小检测代价", "FA 率（次/小时）"]
 
     # 版本任务类型为空时回退项目当前任务类型
     no_tt = SimpleNamespace(
         config_version_id=9, project=asr_proj,
-        config_version=SimpleNamespace(task_type=None, metric_names=["WER %", "CER %", "RTF"]),
+        config_version=SimpleNamespace(task_type=None, metric_names=["WER %", "CER %", "RTF", "EER %", "最小检测代价", "FA 率（次/小时）"]),
     )
     assert goal_task_type(no_tt) == "asr"
-    assert sim.metric_names(no_tt) == ["WER %", "CER %", "RTF"]
+    assert sim.metric_names(no_tt) == ["WER %", "CER %", "RTF", "EER %", "最小检测代价", "FA 率（次/小时）"]
 
 
 def test_backfill_version_task_type_and_metric_names(tmp_path):

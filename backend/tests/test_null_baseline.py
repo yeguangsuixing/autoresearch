@@ -50,7 +50,7 @@ def test_new_wake_and_asr_projects_have_null_baseline_of_metric_count(client, h_
 
     asr = create_project(client, h_admin1, name="空基线识别", task="ASR 语音识别", tests=[])
     assert asr["task_type"] == "asr"
-    assert asr["base_metrics"] == [None, None, None]
+    assert asr["base_metrics"] == [None, None, None, None, None, None]
 
 
 def test_first_simulated_experiment_becomes_best_and_reports_are_safe(client, h_admin1, app):

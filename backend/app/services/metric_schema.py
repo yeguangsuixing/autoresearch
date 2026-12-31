@@ -33,7 +33,7 @@ MAX_CONDITIONS = 20
 
 DEFAULT_METRIC_NAMES = {
     "wake_word": ["唤醒率 %", "误唤醒次数"],
-    "asr": ["WER %", "CER %", "RTF"],
+    "asr": ["WER %", "CER %", "RTF", "EER %", "最小检测代价", "FA 率（次/小时）"],
 }
 
 
@@ -70,6 +70,10 @@ _SCHEMAS: dict[str, list[dict]] = {
         _def("cer", "CER", "CER %", "%", "le", 2, "percent", "cer", "", "avg", False),
         # RTF（实时因子，推理耗时 ÷ 音频时长）：越低越好；流式/实时 ASR 的关键约束指标
         _def("rtf", "RTF", "RTF", "", "le", 3, "number", "rtf", "", "avg", False),
+        # DET/EER 相关：EER（等错误率）、DCF（检测代价函数）、FA 率
+        _def("eer", "EER", "EER %", "%", "le", 2, "percent", "eer", "", "avg", False),
+        _def("min_dcf", "minDCF", "最小检测代价", "", "le", 4, "number", "min_dcf", "", "avg", False),
+        _def("fa_rate", "FA Rate", "FA 率（次/小时）", "次/小时", "le", 2, "number", "fa_rate", "", "avg", False),
     ],
 }
 
@@ -121,11 +125,11 @@ def is_custom_metric_task(task_type: str) -> bool:
 
 
 def task_type_metric_count(task_type: str) -> int:
-    """该任务类型的指标个数：语音唤醒 2 个、语音识别 3 个（WER / CER / RTF），其余（legacy）3 个。"""
+    """该任务类型的指标个数：语音唤醒 2 个、语音识别 6 个（WER / CER / RTF / EER / minDCF / FA Rate），其余（legacy）3 个。"""
     if task_type == "wake_word":
         return 2
     if task_type == "asr":
-        return 3
+        return 6
     return 3
 
 
@@ -543,6 +547,9 @@ def overall_from_test_metrics(task_type: str, test_metrics, tests) -> list | Non
     wer_values = {}
     cer_values = {}
     rtf_values: list[float] = []
+    eer_values: list[float] = []
+    min_dcf_values: list[float] = []
+    fa_rate_values: list[float] = []
     for name, _kind, _item in entries:
         entry = tm.get(name) if isinstance(tm, dict) else None
         if not isinstance(entry, dict):
@@ -553,10 +560,19 @@ def overall_from_test_metrics(task_type: str, test_metrics, tests) -> list | Non
             cer_values[name] = float(entry["cer"])
         if _finite(entry.get("rtf")):
             rtf_values.append(float(entry["rtf"]))
+        if _finite(entry.get("eer")):
+            eer_values.append(float(entry["eer"]))
+        if _finite(entry.get("min_dcf")):
+            min_dcf_values.append(float(entry["min_dcf"]))
+        if _finite(entry.get("fa_rate")):
+            fa_rate_values.append(float(entry["fa_rate"]))
     if not wer_values and not cer_values and not rtf_values:
         return None
     return [
         weighted_error_rate(wer_values, tests) if wer_values else None,
         weighted_error_rate(cer_values, tests) if cer_values else None,
         round(sum(rtf_values) / len(rtf_values), 4) if rtf_values else None,
+        round(sum(eer_values) / len(eer_values), 4) if eer_values else None,
+        round(sum(min_dcf_values) / len(min_dcf_values), 4) if min_dcf_values else None,
+        round(sum(fa_rate_values) / len(fa_rate_values), 4) if fa_rate_values else None,
     ]

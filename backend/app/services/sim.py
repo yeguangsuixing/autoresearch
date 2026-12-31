@@ -803,6 +803,12 @@ def _sim_test_metrics(goal: Goal, v: list, k: int) -> dict | None:
         name = test_parts(t)[0]
         out.setdefault(name, {})["wer"] = round(max(0.0, float(v[0]) + wer_off), 2)
         out.setdefault(name, {})["cer"] = round(max(0.0, float(v[1]) + cer_off), 2)
+        # RTF / EER / minDCF / FA Rate 按测试集派生（确定性小偏移，保持整体指标自洽）
+        if len(v) >= 6 and _is_num(v[3]) and _is_num(v[4]) and _is_num(v[5]):
+            out[name]["rtf"] = round(max(0.0, float(v[2]) + wer_off * 0.05), 3)
+            out[name]["eer"] = round(max(0.0, float(v[3]) + wer_off * 0.35), 2)
+            out[name]["min_dcf"] = round(max(0.0, float(v[4]) + cer_off * 0.01), 4)
+            out[name]["fa_rate"] = round(max(0.0, float(v[5]) + wer_off * 0.15), 2)
     return out or None
 
 
@@ -1143,7 +1149,15 @@ def finish_experiment(session: Session, goal: Goal, exp: Experiment, exps: list[
         elif tt == "wake_word":
             v = [round(min(98.5, max(0.0, 86 + 13 * f + w * 2)), 2), max(0, int(round(16 - 14 * f + w * 1.5)))]
         elif tt == "asr":
-            v = [round(max(0.0, 22 - 17 * f + w * 2), 2), round(max(0.0, 11 - 9 * f + w), 2)]
+            # WER / CER / RTF / EER / minDCF / FA Rate 六项模拟值，全部随训练推进改善
+            v = [
+                round(max(0.0, 22 - 17 * f + w * 2), 2),   # WER
+                round(max(0.0, 11 - 9 * f + w), 2),        # CER
+                round(max(0.0, 0.5 - 0.35 * f + w * 0.05), 3),  # RTF
+                round(max(0.0, 8.5 - 6.5 * f + w * 1.2), 2),    # EER
+                round(max(0.0, 0.12 - 0.09 * f + w * 0.02), 4),  # minDCF
+                round(max(0.0, 5.2 - 4.5 * f + w * 0.8), 2),     # FA Rate
+            ]
         elif a == 1:
             v = [round(2.1 + f + w, 3), round(0.76 + 0.17 * f + w * 0.1, 3), round(0.58 - 0.22 * f + w * 0.2, 3)]
         elif a == 2:
