@@ -105,20 +105,20 @@ def test_wake_word_switch_to_asr_clears_test_kinds_and_uses_wer_cer(client, h_ad
     dto = r.json()
     assert dto["task_type"] == "asr" and dto["task_type_label"] == "语音识别"
     assert dto["version"] == p["version"] + 1
-    assert dto["metric_names"] == ["WER %", "CER %"]
-    assert dto["metric_keys"] == [0, 1]
-    assert dto["base_metrics"] == [None, None]
-    assert [d["key"] for d in dto["metric_defs"]] == ["wer", "cer"]
+    assert dto["metric_names"] == ["WER %", "CER %", "RTF"]
+    assert dto["metric_keys"] == [0, 1, 2]
+    assert dto["base_metrics"] == [None, None, None]
+    assert [d["key"] for d in dto["metric_defs"]] == ["wer", "cer", "rtf"]
     assert [o["value"] for o in dto["test_kind_options"]] == [""]
     assert dto["task_type_options"][-1] == {"value": "acoustic", "label": "声学"}
     # 所有测试集 kind 清空为普通（含默认基准测试集）
     assert len(dto["tests"]) == 4
     assert all(kind_of(t) == "" and len(t) == 3 for t in dto["tests"])
     assert [t[0] for t in dto["tests"]] == ["基准测试集", "唤醒测试集A", "误唤醒测试集B", "普通测试集C"]
-    assert dto["info"][4] == "WER %，CER %"
+    assert dto["info"][4] == "WER %，CER %，RTF"
 
     ver = _versions(app, pid)[-1]
-    assert ver.task_type == "asr" and ver.metric_names == ["WER %", "CER %"]
+    assert ver.task_type == "asr" and ver.metric_names == ["WER %", "CER %", "RTF"]
     assert all(kind_of(t) == "" for t in ver.tests)
     audits = _audits(app, "project.task_type")
     assert audits[-1].detail["previous_task_type"] == "wake_word" and audits[-1].detail["task_type"] == "asr"

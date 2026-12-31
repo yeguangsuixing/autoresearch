@@ -519,6 +519,8 @@ export interface ReportData {
     cards?: [string, string][]
     adopt?: string
     next_actions?: string[]
+    /** 语音唤醒：误唤醒约束优先判定（约束未达标时唤醒率提升不采纳） */
+    constraint_first?: { ok?: boolean; summary?: string; verdict?: string } | null
   } | null
   agent_report?: {
     model: string
@@ -528,6 +530,8 @@ export interface ReportData {
     latency_ms: number
     created_at: string
   } | null
+  /** 按测试集派生指标：误唤醒/小时、唤醒率 95% Wilson 区间等（不改写原始 test_metrics） */
+  derived_test_metrics?: Record<string, { false_wake_per_hour?: number; wake_rate_ci?: [number, number] }> | null
 }
 
 export interface ReviewData {

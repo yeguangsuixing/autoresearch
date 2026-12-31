@@ -690,6 +690,29 @@
           <option v-for="o in testKindOptions" :key="o.value" :value="o.value">{{ o.label }}</option>
         </select>
       </label>
+      <template v-if="project.task_type === 'wake_word' || project.task_type === 'asr'">
+        <p class="muted" style="margin: 8px 0 0; font-size: 12px">
+          测试集统计（可选，用于换算 FA/小时、唤醒率置信区间与按词数加权 WER/CER；填 0 或留空表示未登记）：
+        </p>
+        <div class="form-grid">
+          <label v-if="project.task_type === 'wake_word'">
+            唤醒正样本数
+            <input v-model.number="newTestMeta.positive_count" data-testid="add-test-positive-count" type="number" min="0" step="1" placeholder="例如 1000" />
+          </label>
+          <label>
+            总时长（小时）
+            <input v-model.number="newTestMeta.duration_hours" data-testid="add-test-duration-hours" type="number" min="0" step="0.1" placeholder="例如 24（误唤醒测试集/ASR）" />
+          </label>
+          <label>
+            总词数（WER 权重）
+            <input v-model.number="newTestMeta.word_count" data-testid="add-test-word-count" type="number" min="0" step="1" placeholder="ASR 词数" />
+          </label>
+          <label>
+            总字数（CER 权重）
+            <input v-model.number="newTestMeta.char_count" data-testid="add-test-char-count" type="number" min="0" step="1" placeholder="ASR 字数" />
+          </label>
+        </div>
+      </template>
       <p v-if="testError" role="alert" data-testid="test-error" style="color: #b0322c; margin: 6px 0 0">{{ testError }}</p>
       <div v-if="testCheck || testCheckError" style="margin-top: 8px; max-height: 240px; overflow: auto" data-testid="test-check-panel">
         <small data-testid="test-check-msg" :class="testCheckError ? '' : 'muted'" :style="testCheckError ? 'color: #b0322c' : ''">{{ testCheckError || testCheckMessage }}</small>
@@ -1023,7 +1046,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import type { ComputedRef } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus/es/components/message/index'
@@ -1086,6 +1109,9 @@ const newTestName = ref('')
 const newTestPath = ref('')
 const newTestDesc = ref('')
 const newTestKind = ref('wake')
+const newTestMeta = reactive<{ positive_count: number | null; duration_hours: number | null; word_count: number | null; char_count: number | null }>({
+  positive_count: null, duration_hours: null, word_count: null, char_count: null,
+})
 const testOpen = ref(false)
 const testDeleting = ref<number | null>(null)
 const deleteOpen = ref(false)
@@ -2453,6 +2479,10 @@ function resetTestForm() {
   newTestPath.value = ''
   newTestDesc.value = ''
   newTestKind.value = 'wake'
+  newTestMeta.positive_count = null
+  newTestMeta.duration_hours = null
+  newTestMeta.word_count = null
+  newTestMeta.char_count = null
   testError.value = ''
   testCheck.value = null
   testCheckError.value = ''
@@ -2473,6 +2503,12 @@ async function appendTest() {
       description: newTestDesc.value,
     }
     if (project.value.task_type === 'wake_word') body.kind = newTestKind.value
+    const meta: Record<string, number> = {}
+    if (Number(newTestMeta.positive_count) > 0) meta.positive_count = Math.round(Number(newTestMeta.positive_count))
+    if (Number(newTestMeta.duration_hours) > 0) meta.duration_hours = Number(newTestMeta.duration_hours)
+    if (Number(newTestMeta.word_count) > 0) meta.word_count = Math.round(Number(newTestMeta.word_count))
+    if (Number(newTestMeta.char_count) > 0) meta.char_count = Math.round(Number(newTestMeta.char_count))
+    if (Object.keys(meta).length) body.meta = meta
     project.value = await api.post(`/projects/${project.value.id}/tests`, body)
     testOpen.value = false
     resetTestForm()

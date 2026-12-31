@@ -72,7 +72,7 @@ import { computed, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { api, compareExperiments } from '../api/client'
 import type { ExperimentDTO, GoalDetail, MetricDef } from '../api/types'
-import { errText } from '../utils/format'
+import { errText, testKind, testKindLabel } from '../utils/format'
 
 const route = useRoute()
 const router = useRouter()
@@ -198,6 +198,11 @@ const rows = computed<CompareRow[]>(() => {
   })
 
   // 测试集指标：取各实验 test_metrics 的并集
+  const goalTests = Array.isArray((goal.value as any)?.tests) ? (goal.value as any).tests : []
+  const kindByName = new Map<string, string>()
+  for (const t of goalTests) {
+    if (Array.isArray(t) && t[0]) kindByName.set(String(t[0]), testKind(t))
+  }
   const testNames: string[] = []
   for (const e of exps) {
     const tm = e.test_metrics as Record<string, Record<string, number>> | null | undefined
@@ -205,7 +210,15 @@ const rows = computed<CompareRow[]>(() => {
       if (!testNames.includes(name)) testNames.push(name)
     }
   }
+  const metricLabel = (key: string): string => {
+    const def = metricDefs.value.find((d) => d.key === key || d.test_metric === key)
+    const name = def?.label || def?.name || ''
+    if (name) return name
+    return key
+  }
   for (const testName of testNames) {
+    const kind = kindByName.get(testName) || ''
+    const kindText = kind ? `（${testKindLabel(kind)}）` : ''
     const keys: string[] = []
     for (const e of exps) {
       const entry = (e.test_metrics as any)?.[testName]
@@ -222,9 +235,11 @@ const rows = computed<CompareRow[]>(() => {
       })
       const def = metricDefs.value.find((d) => d.key === key || d.test_metric === key)
       const direction: 'ge' | 'le' = def?.direction === 'le' ? 'le' : 'ge'
+      const unit = def?.unit || ''
+      const unitText = unit && unit !== '%' && unit !== '次' ? `（${unit}）` : ''
       out.push({
         key: `test-${testName}-${key}`,
-        label: `测试集 · ${testName} · ${key}`,
+        label: `${testName}${kindText} · ${metricLabel(key)}${unitText}`,
         cells: values.map((v) => (v === null ? '—' : fmtNumber(v, def?.decimals ?? 2))),
         numeric: values,
         direction,

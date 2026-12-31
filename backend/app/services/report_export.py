@@ -626,10 +626,24 @@ def _render_test_metrics(report: dict, defs: list[dict]) -> str:
     headers = ["测试集"] + [
         _text(c.get("label") or c.get("name") or c.get("key")).strip() or "指标" for c in cols
     ]
+    tests_raw = report.get("tests") if isinstance(report.get("tests"), list) else []
+    kind_by_name: dict[str, str] = {}
+    for item in tests_raw:
+        if isinstance(item, (list, tuple)) and item and item[0]:
+            name = str(item[0]).strip()
+            kind = str(item[3]).strip() if len(item) > 3 and item[3] is not None else ""
+            kind_by_name[name] = kind
+        elif isinstance(item, dict):
+            name = str(item.get("name") or "").strip()
+            if name:
+                kind_by_name[name] = str(item.get("kind") or "").strip()
+    kind_labels = {"wake": "唤醒测试集", "false_wake": "误唤醒测试集", "": "普通测试集"}
     rows: list[list[Any]] = []
     for test_name, values in test_metrics.items():
         entry = values if isinstance(values, dict) else {}
-        rows.append([test_name] + [_fmt_metric_value(c, entry.get(c.get("key"))) for c in cols])
+        kind = kind_by_name.get(str(test_name), "")
+        label = f"{test_name}（{kind_labels.get(kind, '普通测试集')}）" if kind else str(test_name)
+        rows.append([label] + [_fmt_metric_value(c, entry.get(c.get("key"))) for c in cols])
     table = _md_table(headers, rows)
     return f"## 按测试集指标\n\n{table}" if table else ""
 
@@ -664,6 +678,10 @@ def _render_conclusion(report: dict) -> str:
         parts.append(f"> {one_line}")
     cards = conclusion.get("cards") if isinstance(conclusion.get("cards"), list) else []
     rows = []
+    cf = conclusion.get("constraint_first")
+    if isinstance(cf, dict):
+        rows.append(["约束优先判定", _text(cf.get("verdict")).strip()])
+        rows.append(["误唤醒约束核对", _text(cf.get("summary")).strip()])
     for item in cards:
         if isinstance(item, (list, tuple)) and len(item) >= 2:
             rows.append([_text(item[0]).strip(), _text(item[1]).strip()])

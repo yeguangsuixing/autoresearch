@@ -33,6 +33,9 @@ class TestBody(BaseModel):
     path: str
     description: str = ""
     kind: str = ""
+    # 测试集统计元信息（可选，仅唤醒 / ASR 测试集使用）：
+    # positive_count / duration_hours / word_count / char_count / noise / speaker
+    meta: dict | None = None
 
 
 class MCPHeaderBody(BaseModel):

@@ -46,7 +46,7 @@ from app.services.sim import (
     metric_names,
     ratio,
 )
-from app.services.test_sets import make_test, test_kind, test_parts
+from app.services.test_sets import make_test, test_kind, test_meta, test_parts
 
 DOMAIN_WORDS = re.compile(r"声|音|降噪")
 VISION_WORDS = re.compile(r"图|视觉|cnn|vision|image|检测|分割", re.I)
@@ -151,7 +151,8 @@ def resolve_metrics(domain: int, text: str) -> tuple[list[str] | None, list[int]
 def resolve_task_metrics(domain: int, task_type: str, text: str) -> tuple[list[str] | None, list[int]]:
     """按项目任务类型解析指标：唤醒 / 识别项目固定使用 schema 指标（忽略用户自定义指标文字）。"""
     if is_custom_metric_task(task_type):
-        return list(DEFAULT_METRIC_NAMES[task_type]), list(range(2))
+        names = list(DEFAULT_METRIC_NAMES[task_type])
+        return names, list(range(len(names)))
     return resolve_metrics(domain, text)
 
 
@@ -1940,7 +1941,7 @@ def update_profile(db: Session, user: User, project_id: int, values: list[str], 
     return project_dto(db, project, user)
 
 
-def append_test(db: Session, user: User, project_id: int, name: str, path: str, description: str = "", kind: str = "") -> dict:
+def append_test(db: Session, user: User, project_id: int, name: str, path: str, description: str = "", kind: str = "", meta=None) -> dict:
     project = get_owned_project(db, user, project_id)
     name = (name or "").strip()
     path = (path or "").strip().rstrip("/")
@@ -1956,7 +1957,7 @@ def append_test(db: Session, user: User, project_id: int, name: str, path: str, 
     tests = copy.deepcopy(prev.tests)
     if any(test_parts(t)[0] == name or test_parts(t)[1].rstrip("/") == path for t in tests) or any(r[2].rstrip("/") == path for r in prev.dataset["rows"]):
         raise HTTPException(status_code=422, detail="测试集名称和路径需独立")
-    tests.append(make_test(name, path, description, kind))
+    tests.append(make_test(name, path, description, kind, meta))
     ver = ProjectConfigVersion(
         project_id=project.id, version=prev.version + 1, info=list(prev.info), metric_keys=list(prev.metric_keys),
         metric_names=list(prev.metric_names) if prev.metric_names else None,
@@ -1989,7 +1990,7 @@ def update_test_kind(db: Session, user: User, project_id: int, index: int, kind:
     old_kind = test_kind(tests[index])
     if old_kind == norm:
         return project_dto(db, project, user)
-    tests[index] = make_test(name, path, desc, norm)
+    tests[index] = make_test(name, path, desc, norm, test_meta(tests[index]))
     ver = ProjectConfigVersion(
         project_id=project.id, version=prev.version + 1, info=list(prev.info), metric_keys=list(prev.metric_keys),
         metric_names=list(prev.metric_names) if prev.metric_names else None,
@@ -2025,12 +2026,12 @@ def update_task_type(db: Session, user: User, project_id: int, task_type: str) -
         tests = copy.deepcopy(prev.tests or [])
     elif tt == "asr":
         names = list(DEFAULT_METRIC_NAMES["asr"])
-        keys = [0, 1]
-        tests = [make_test(*test_parts(t), "") for t in (prev.tests or [])]
+        keys = list(range(len(names)))
+        tests = [make_test(*test_parts(t), "", test_meta(t)) for t in (prev.tests or [])]
     else:
         names = list(NAMES[project.domain])
         keys = [0, 1, 2]
-        tests = [make_test(*test_parts(t), "") for t in (prev.tests or [])]
+        tests = [make_test(*test_parts(t), "", test_meta(t)) for t in (prev.tests or [])]
     # 指标集合随任务类型变化：旧基线无法对应到新指标，统一置空（待首个实验重新建立）
     base = empty_base_metrics(len(names))
     info = list(prev.info or [])

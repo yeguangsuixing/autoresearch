@@ -245,10 +245,10 @@ def test_non_wake_rank_key_and_refresh_unchanged(client, h_admin1, app):
         assert goal.top == 1 and goal.best == v1
 
     asr = create_project(client, h_admin1, name="ASR 项目", task="ASR 语音识别", tests=[])
-    ag = create_goal(client, h_admin1, asr["id"], name="ASR 目标", target=[10, None], tests=[["基准测试集", "/data/test"]], concurrency=1)
+    ag = create_goal(client, h_admin1, asr["id"], name="ASR 目标", target=[10, None, None], tests=[["基准测试集", "/data/test"]], concurrency=1)
     with app.state.session_factory() as db:
         goal = db.get(Goal, ag["id"])
-        v = [8.0, 5.0]
+        v = [8.0, 5.0, 0.8]
         assert sim.rank_key(goal, v) == (sim.score(goal, v),)
         assert sim.rank_key(goal, v, baseline=True) == (sim.score(goal, v),)
         assert optimization_hint(goal) is None

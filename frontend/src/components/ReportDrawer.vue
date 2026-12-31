@@ -103,6 +103,14 @@
             <p v-if="report.conclusion.adopt" class="muted report-conclusion-adopt" data-testid="report-conclusion-adopt">
               <b>采纳结论：</b>{{ report.conclusion.adopt }}
             </p>
+            <p
+              v-if="report.conclusion.constraint_first"
+              class="report-conclusion-constraint"
+              :class="report.conclusion.constraint_first.ok ? 'ok-text' : 'error-text'"
+              data-testid="report-conclusion-constraint"
+            >
+              <b>约束优先判定：</b>{{ report.conclusion.constraint_first.verdict }}（{{ report.conclusion.constraint_first.summary }}）
+            </p>
           </section>
 
           <div class="metricrow">
@@ -161,7 +169,11 @@
                 </thead>
                 <tbody>
                   <tr v-for="row in reportTestRows" :key="row.test">
-                    <td>{{ row.test }}</td>
+                    <td>
+                      {{ row.test }}
+                      <span v-if="row.kind_label" class="tag gray" :data-testid="'report-test-kind-' + row.test">{{ row.kind_label }}</span>
+                      <small v-if="derivedText(row.test)" class="muted derived-note" :data-testid="'report-test-derived-' + row.test">{{ derivedText(row.test) }}</small>
+                    </td>
                     <td v-for="c in reportTestColumns" :key="c.key">{{ formatMetricValue(c, row.values[c.key]) }}</td>
                   </tr>
                 </tbody>
@@ -454,7 +466,7 @@ import type { ReportBlock, ReportData } from '../api/types'
 import ExperimentAgentDialog from './ExperimentAgentDialog.vue'
 import ExperimentOpsDialog from './ExperimentOpsDialog.vue'
 import ExperimentProgressModal from './ExperimentProgressModal.vue'
-import { errText, remoteStatusLabel, statusClass } from '../utils/format'
+import { errText, remoteStatusLabel, statusClass, testKind, testKindLabel } from '../utils/format'
 import { renderMarkdown } from '../utils/markdown'
 import {
   conditionIcon,
@@ -542,8 +554,34 @@ const reportTestMetrics = computed<Record<string, Record<string, number>>>(() =>
   return tm && typeof tm === 'object' && !Array.isArray(tm) ? tm : {}
 })
 
+const reportDerived = computed<Record<string, any>>(() => {
+  const raw = (reportAny.value as any)?.derived_test_metrics
+  return raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {}
+})
+
+function derivedText(testName: string): string {
+  const d = reportDerived.value[testName]
+  if (!d || typeof d !== 'object') return ''
+  const parts: string[] = []
+  if (typeof d.false_wake_per_hour === 'number') parts.push(`FA ${Number(d.false_wake_per_hour).toFixed(2)} 次/小时`)
+  if (Array.isArray(d.wake_rate_ci) && d.wake_rate_ci.length === 2) {
+    parts.push(`95% CI [${Number(d.wake_rate_ci[0]).toFixed(2)}%, ${Number(d.wake_rate_ci[1]).toFixed(2)}%]`)
+  }
+  return parts.join(' · ')
+}
+
 const reportTestRows = computed(() =>
-  Object.entries(reportTestMetrics.value).map(([test, values]) => ({ test, values: values || {} })),
+  Object.entries(reportTestMetrics.value).map(([test, values]) => {
+    const tests: any[] = Array.isArray((reportAny.value as any)?.tests) ? (reportAny.value as any).tests : []
+    const item = tests.find((t: any) => Array.isArray(t) && String(t[0]) === test)
+    const kind = item ? testKind(item) : ''
+    return {
+      test,
+      kind,
+      kind_label: kind ? testKindLabel(kind) : '',
+      values: values || {},
+    }
+  }),
 )
 
 const reportTestColumns = computed<any[]>(() => {

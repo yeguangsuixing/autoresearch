@@ -169,7 +169,7 @@ def check_project_tests(project_id: int, request: Request, user: User = Depends(
 
 @router.post("/projects/{project_id}/tests")
 def append_test(project_id: int, body: TestBody, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    return proj_svc.append_test(db, user, project_id, body.name, body.path, body.description, body.kind)
+    return proj_svc.append_test(db, user, project_id, body.name, body.path, body.description, body.kind, body.meta)
 
 
 @router.put("/projects/{project_id}/tests/{index}/kind")

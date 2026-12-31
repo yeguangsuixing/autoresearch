@@ -33,7 +33,7 @@ MAX_CONDITIONS = 20
 
 DEFAULT_METRIC_NAMES = {
     "wake_word": ["唤醒率 %", "误唤醒次数"],
-    "asr": ["WER %", "CER %"],
+    "asr": ["WER %", "CER %", "RTF"],
 }
 
 
@@ -68,6 +68,8 @@ _SCHEMAS: dict[str, list[dict]] = {
     "asr": [
         _def("wer", "WER", "WER %", "%", "le", 2, "percent", "wer", "", "avg", False),
         _def("cer", "CER", "CER %", "%", "le", 2, "percent", "cer", "", "avg", False),
+        # RTF（实时因子，推理耗时 ÷ 音频时长）：越低越好；流式/实时 ASR 的关键约束指标
+        _def("rtf", "RTF", "RTF", "", "le", 3, "number", "rtf", "", "avg", False),
     ],
 }
 
@@ -119,8 +121,12 @@ def is_custom_metric_task(task_type: str) -> bool:
 
 
 def task_type_metric_count(task_type: str) -> int:
-    """该任务类型的指标个数：语音唤醒 / 语音识别 2 个，其余（legacy）3 个。"""
-    return 2 if is_custom_metric_task(task_type) else 3
+    """该任务类型的指标个数：语音唤醒 2 个、语音识别 3 个（WER / CER / RTF），其余（legacy）3 个。"""
+    if task_type == "wake_word":
+        return 2
+    if task_type == "asr":
+        return 3
+    return 3
 
 
 def _apply_metric_names(defs: list[dict], names) -> list[dict]:
@@ -373,9 +379,120 @@ def evaluate_conditions(conditions, test_metrics) -> list[dict]:
     return out
 
 
-def overall_from_test_metrics(task_type: str, test_metrics, tests) -> list | None:
-    """由各测试集指标聚合项目整体指标（唤醒率取平均、误唤醒次数取总和；ASR WER/CER 取平均）。
+def _norm_meta(meta) -> dict:
+    """轻量归一化测试集元信息（避免与 test_sets 循环 import）。"""
+    if not isinstance(meta, dict):
+        return {}
+    out: dict = {}
+    for key in ("positive_count", "word_count", "char_count"):
+        try:
+            v = int(float(meta.get(key)))
+        except (TypeError, ValueError):
+            continue
+        if v >= 0:
+            out[key] = v
+    try:
+        v = float(meta.get("duration_hours"))
+        if v > 0:
+            out["duration_hours"] = v
+    except (TypeError, ValueError):
+        pass
+    return out
 
+
+def test_meta_from_item(item) -> dict:
+    """从测试集条目读取元信息（兼容 dict / 5 元组 / 3-4 元组）。"""
+    if isinstance(item, dict):
+        return _norm_meta(item.get("meta") if item.get("meta") is not None else item.get("元信息"))
+    if isinstance(item, (list, tuple)) and len(item) > 4:
+        return _norm_meta(item[4])
+    return {}
+
+
+def false_wake_per_hour(false_wake_count, duration_hours) -> float | None:
+    """误唤醒次数 ÷ 测试时长（小时）；时长缺失/非正或次数缺失返回 None。"""
+    if not _finite(false_wake_count) or not _finite(duration_hours):
+        return None
+    try:
+        hours = float(duration_hours)
+        count = float(false_wake_count)
+    except (TypeError, ValueError):
+        return None
+    if hours <= 0:
+        return None
+    return round(count / hours, 4)
+
+
+def wilson_interval(successes, total, z: float = 1.96) -> tuple[float, float] | None:
+    """二项比例的 Wilson 置信区间（返回百分比数值）；样本量缺失/非正返回 None。"""
+    if not _finite(successes) or not _finite(total):
+        return None
+    try:
+        n = float(total)
+        s = float(successes)
+    except (TypeError, ValueError):
+        return None
+    if n <= 0 or s < 0 or s > n:
+        return None
+    p = s / n
+    denom = 1 + z * z / n
+    center = (p + z * z / (2 * n)) / denom
+    margin = z * math.sqrt((p * (1 - p) + z * z / (4 * n)) / n) / denom
+    lo = max(0.0, center - margin)
+    hi = min(1.0, center + margin)
+    return round(lo * 100, 2), round(hi * 100, 2)
+
+
+def wake_rate_interval(wake_rate, positive_count) -> tuple[float, float] | None:
+    """已知唤醒率（%）与正样本数，返回 95% Wilson 区间 [lo, hi]（%）。"""
+    if not _finite(wake_rate) or not _finite(positive_count):
+        return None
+    try:
+        n = float(positive_count)
+        rate = float(wake_rate)
+    except (TypeError, ValueError):
+        return None
+    if n <= 0 or rate < 0 or rate > 100:
+        return None
+    successes = rate / 100.0 * n
+    return wilson_interval(successes, n)
+
+
+def weighted_error_rate(values: dict, tests: list) -> float | None:
+    """按测试集词数/字数加权计算 WER 或 CER（%）。
+
+    values 为 {测试集名: 错误率%}；各测试集 meta 中的 word_count / char_count 作为权重。
+    仅当至少一个测试集提供了权重时使用加权；否则回退算术平均（保持旧行为）。
+    """
+    if not isinstance(values, dict) or not values:
+        return None
+    weights: list[tuple[float, float]] = []
+    for item in tests or []:
+        if isinstance(item, dict):
+            name = str(item.get("name") or item.get("名称") or "").strip()
+        elif isinstance(item, (list, tuple)) and item:
+            name = str(item[0] or "").strip()
+        else:
+            name = ""
+        if not name or name not in values or not _finite(values.get(name)):
+            continue
+        meta = test_meta_from_item(item)
+        weight = meta.get("word_count") or meta.get("char_count")
+        if weight and weight > 0:
+            weights.append((float(values[name]), float(weight)))
+    if weights:
+        total_w = sum(w for _v, w in weights)
+        return round(sum(v * w for v, w in weights) / total_w, 4) if total_w > 0 else None
+    nums = [float(values[k]) for k in values if _finite(values.get(k))]
+    return round(sum(nums) / len(nums), 4) if nums else None
+
+
+def overall_from_test_metrics(task_type: str, test_metrics, tests) -> list | None:
+    """由各测试集指标聚合项目整体指标。
+
+    - 语音唤醒：唤醒率取平均、误唤醒次数取总和；
+    - 语音识别：WER / CER 优先按各测试集词数/字数加权（需测试集 meta 提供 word_count/char_count），
+      未提供权重时回退算术平均。
     返回与项目指标等长的列表（某项缺数据为 None）；legacy 类型或完全无数据返回 None。
     """
     if task_type not in ("wake_word", "asr"):
@@ -403,12 +520,12 @@ def overall_from_test_metrics(task_type: str, test_metrics, tests) -> list | Non
             return str(item[0] or "").strip()
         return ""
 
-    entries = [(name_of(t), kind_of(t)) for t in tests]
+    entries = [(name_of(t), kind_of(t), t) for t in tests]
     if task_type == "wake_word":
         wake_vals = []
         false_total = 0.0
         false_seen = False
-        for name, kind in entries:
+        for name, kind, item in entries:
             entry = tm.get(name) if isinstance(tm, dict) else None
             if not isinstance(entry, dict):
                 continue
@@ -423,19 +540,23 @@ def overall_from_test_metrics(task_type: str, test_metrics, tests) -> list | Non
             round(sum(wake_vals) / len(wake_vals), 4) if wake_vals else None,
             round(false_total, 4) if false_seen else None,
         ]
-    wer_vals = []
-    cer_vals = []
-    for name, _kind in entries:
+    wer_values = {}
+    cer_values = {}
+    rtf_values: list[float] = []
+    for name, _kind, _item in entries:
         entry = tm.get(name) if isinstance(tm, dict) else None
         if not isinstance(entry, dict):
             continue
         if _finite(entry.get("wer")):
-            wer_vals.append(float(entry["wer"]))
+            wer_values[name] = float(entry["wer"])
         if _finite(entry.get("cer")):
-            cer_vals.append(float(entry["cer"]))
-    if not wer_vals and not cer_vals:
+            cer_values[name] = float(entry["cer"])
+        if _finite(entry.get("rtf")):
+            rtf_values.append(float(entry["rtf"]))
+    if not wer_values and not cer_values and not rtf_values:
         return None
     return [
-        round(sum(wer_vals) / len(wer_vals), 4) if wer_vals else None,
-        round(sum(cer_vals) / len(cer_vals), 4) if cer_vals else None,
+        weighted_error_rate(wer_values, tests) if wer_values else None,
+        weighted_error_rate(cer_values, tests) if cer_values else None,
+        round(sum(rtf_values) / len(rtf_values), 4) if rtf_values else None,
     ]

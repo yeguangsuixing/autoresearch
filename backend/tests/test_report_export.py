@@ -121,11 +121,11 @@ def test_export_report_markdown_structure(app, client, h_admin1):
     assert "| 唤醒测试集A 唤醒率 | 唤醒测试集A 唤醒率 ≥ 95% | 96.50% | ✓ 满足 |" in content
     assert "| 误唤醒测试集B 误唤醒次数 | 误唤醒测试集B 误唤醒次数 ≤ 5 | 4 | ✓ 满足 |" in content
 
-    # 按测试集指标
+    # 按测试集指标（测试集列带类型标签）
     assert "## 按测试集指标" in content
     assert "| 测试集 | 唤醒率 % | 误唤醒次数 |" in content
-    assert "| 唤醒测试集A | 96.50% | — |" in content
-    assert "| 误唤醒测试集B | — | 4 |" in content
+    assert "| 唤醒测试集A（唤醒测试集） | 96.50% | — |" in content
+    assert "| 误唤醒测试集B（误唤醒测试集） | — | 4 |" in content
 
     # 各章节标题（含作者标注）
     assert "## 一、实验背景与动机（协调者 Agent）" in content

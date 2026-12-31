@@ -22,6 +22,7 @@ from app.services.metric_schema import (
     TASK_TYPE_LABELS,
     condition_text,
     evaluate_conditions,
+    false_wake_per_hour,
     fmt_metric_delta,
     fmt_metric_value,
     fmt_number,
@@ -38,7 +39,9 @@ from app.services.metric_schema import (
     task_type_label,
     task_type_metric_count,
     test_kind_label,
+    test_meta_from_item,
     version_task_type,
+    wake_rate_interval,
 )
 from app.services.progress import experiment_stage, live_stage, progress_info
 from app.services.test_sets import test_kind, test_parts
@@ -3846,6 +3849,9 @@ def _build_real_report(goal: Goal, exp: Experiment, exps: list[Experiment], db: 
     )
     conclusion["adopt"] = conclusion_adopt
     conclusion["next_actions"] = conclusion_next_actions
+    kws_verdict = _kws_constraint_verdict(goal, exp)
+    if kws_verdict is not None:
+        conclusion["constraint_first"] = kws_verdict
     duration = _fmt_remote_duration(exp.remote_started_at, utcnow() if live else (exp.remote_finished_at or exp.finished_at))
     return {
         "mode": "real",
@@ -3871,6 +3877,8 @@ def _build_real_report(goal: Goal, exp: Experiment, exps: list[Experiment], db: 
         "conditions": goal.conditions or [],
         "condition_results": evaluate_conditions(goal.conditions or [], exp.test_metrics),
         "test_metrics": exp.test_metrics,
+        "tests": goal.tests or [],
+        "derived_test_metrics": derived_test_metrics(goal_task_type(goal), exp.test_metrics, goal.tests or []),
         "header": {
             "id": exp.id, "serial": exp.serial, "title": f"EXP-{exp.serial} · {direction_label} · 实验报告",
             "status": exp.result or exp.state, "unstarted": is_unstarted(exp), "live": live, "benchmark": "当前最佳方案" if exp.result == "刷新最佳" and (_latest_best_serial(exps, exp) == exp.serial if live else _benchmark_at_finish(exp, exps)) else None,
@@ -3904,6 +3912,71 @@ def report_experiments(db: Session, goal_id: int) -> list[Experiment]:
         .options(load_only(*cols))
         .order_by(Experiment.serial)
     ).all()
+
+
+def derived_test_metrics(task_type: str, test_metrics, tests) -> dict[str, dict]:
+    """由按测试集指标 + 测试集元信息派生的可读指标（不改写原始 test_metrics）。
+
+    - 语音唤醒：误唤醒测试集计算「误唤醒/小时」；唤醒测试集按正样本数计算唤醒率 95% Wilson 区间；
+    - 语音识别：按测试集 meta 的 word_count / char_count 计算加权整体 WER / CER。
+    返回 {测试集名: {派生键: 值}}，无可用数据时返回 {}。
+    """
+    tm = test_metrics if isinstance(test_metrics, dict) else {}
+    out: dict[str, dict] = {}
+    if not tm:
+        return out
+    tests = tests if isinstance(tests, list) else []
+    if task_type == "wake_word":
+        for item in tests:
+            name = str(item[0] if isinstance(item, (list, tuple)) and item else (item.get("name") if isinstance(item, dict) else "")).strip()
+            entry = tm.get(name) if isinstance(tm, dict) else None
+            if not isinstance(entry, dict):
+                continue
+            meta = test_meta_from_item(item)
+            derived: dict = {}
+            kind = test_kind(item)
+            if kind == "false_wake":
+                fa = false_wake_per_hour(entry.get("false_wake_count"), meta.get("duration_hours"))
+                if fa is not None:
+                    derived["false_wake_per_hour"] = fa
+            if kind == "wake":
+                interval = wake_rate_interval(entry.get("wake_rate"), meta.get("positive_count"))
+                if interval is not None:
+                    derived["wake_rate_ci"] = [interval[0], interval[1]]
+            if derived:
+                out[name] = derived
+    return out
+
+
+def _kws_constraint_verdict(goal: Goal, exp: Experiment) -> dict | None:
+    """语音唤醒：误唤醒约束优先判定（报告顶部展示，避免主指标 Δ 看起来变好但被约束否决）。"""
+    if goal_task_type(goal) != "wake_word":
+        return None
+    conds = evaluate_conditions(goal.conditions or [], exp.test_metrics)
+    fw_conds = [c for c in conds if c.get("metric") == "false_wake_count"]
+    targets = list(goal.target or [])
+    metrics = list(exp.metrics or [])
+    parts: list[str] = []
+    ok = True
+    for c in fw_conds:
+        if c.get("missing") or c.get("actual") is None:
+            parts.append(f"{condition_text(c)}（缺数据）")
+            ok = False
+        else:
+            actual = fmt_number(float(c["actual"]), 0)
+            parts.append(f"{condition_text(c)}（实测 {actual} 次）")
+            if not c.get("satisfied"):
+                ok = False
+    if len(targets) > 1 and targets[1] is not None and len(metrics) > 1 and _is_num(metrics[1]):
+        target = float(targets[1])
+        actual = float(metrics[1])
+        parts.append(f"整体误唤醒次数目标 ≤ {fmt_number(target, 0)}（实测 {fmt_number(actual, 0)}）")
+        if actual > target:
+            ok = False
+    if not parts:
+        return None
+    verdict = "误唤醒约束达标" if ok else "因误唤醒约束未达标，本次结果不采纳（唤醒率提升不抵消误唤醒超标）"
+    return {"ok": bool(ok), "summary": "；".join(parts), "verdict": verdict}
 
 
 def build_report(goal: Goal, exp: Experiment, exps: list[Experiment], db: Session | None = None) -> dict:
@@ -4223,6 +4296,9 @@ def build_report(goal: Goal, exp: Experiment, exps: list[Experiment], db: Sessio
     )
     sim_conclusion["adopt"] = sim_decision["adopt"]
     sim_conclusion["next_actions"] = sim_decision["next_actions"]
+    kws_verdict = _kws_constraint_verdict(goal, exp)
+    if kws_verdict is not None:
+        sim_conclusion["constraint_first"] = kws_verdict
     return {
         "mode": "sim",
         "experiment": {
@@ -4242,6 +4318,8 @@ def build_report(goal: Goal, exp: Experiment, exps: list[Experiment], db: Sessio
         "conditions": goal.conditions or [],
         "condition_results": evaluate_conditions(goal.conditions or [], exp.test_metrics),
         "test_metrics": exp.test_metrics,
+        "tests": goal.tests or [],
+        "derived_test_metrics": derived_test_metrics(goal_task_type(goal), exp.test_metrics, goal.tests or []),
         "header": {
             "id": exp.id, "serial": exp.serial, "title": f"EXP-{exp.serial} · {IDEAS[a][exp.kind]} · 实验报告",
             "status": exp.result or exp.state, "unstarted": is_unstarted(exp), "live": live, "benchmark": "当前最佳方案" if exp.result == "刷新最佳" and (_latest_best_serial(exps, exp) == exp.serial if live else _benchmark_at_finish(exp, exps)) else None,

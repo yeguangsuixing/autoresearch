@@ -524,7 +524,7 @@
 
     <div class="pair">
       <section>
-        <TrendChart :trend="goal.trend" :target="goal.target" :domain="goal.domain" :metric-names="goal.metric_names" :metric-defs="metricDefs" />
+        <TrendChart :trend="goal.trend" :target="goal.target" :domain="goal.domain" :metric-names="goal.metric_names" :metric-defs="metricDefs" :tests="goal.tests" />
       </section>
       <section>
         <h3 style="margin-bottom: 6px">◈ 协调者 · <span data-testid="goal-live-count">{{ goal.live_count }}/{{ goal.effective_concurrency ?? goal.n }}</span> 并发<template v-if="(goal.gpus_per_experiment ?? 1) > 1"> · 每实验 {{ goal.gpus_per_experiment }} GPU</template><template v-if="goal.execution_mode === 'executor'"> · 执行方式：执行者 Agent 监督</template></h3>

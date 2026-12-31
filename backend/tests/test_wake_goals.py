@@ -69,8 +69,9 @@ def test_metric_schema_detection_and_defs():
     assert wake[1]["test_metric"] == "false_wake_count" and wake[1]["test_kind"] == "false_wake"
 
     asr = metric_defs("asr")
-    assert [d["key"] for d in asr] == ["wer", "cer"]
-    assert all(d["direction"] == "le" and d["format"] == "percent" and d["aggregate"] == "avg" for d in asr)
+    assert [d["key"] for d in asr] == ["wer", "cer", "rtf"]
+    assert all(d["direction"] == "le" and d["aggregate"] == "avg" for d in asr)
+    assert [d["format"] for d in asr] == ["percent", "percent", "number"]
     assert all(d["test_kind"] == "" and d["test_metric"] == d["key"] for d in asr)
 
     # legacy 3 指标保持原样
@@ -88,7 +89,7 @@ def test_metric_schema_detection_and_defs():
     assert kind_options("vision") == [{"value": "", "label": "普通测试集"}]
     assert task_type_label("wake_word") == "语音唤醒" and task_type_label("asr") == "语音识别"
     assert DEFAULT_METRIC_NAMES["wake_word"] == ["唤醒率 %", "误唤醒次数"]
-    assert DEFAULT_METRIC_NAMES["asr"] == ["WER %", "CER %"]
+    assert DEFAULT_METRIC_NAMES["asr"] == ["WER %", "CER %", "RTF"]
     import app.services.metric_schema as metric_schema
     assert not hasattr(metric_schema, "DEFAULT_BASE_METRICS")
 
@@ -131,9 +132,9 @@ def test_wake_project_task_type_metrics_and_test_kinds(client, h_admin1, app):
     # ASR 项目
     a = create_project(client, h_admin1, name="识别项目", task="ASR 语音识别", tests=[])
     assert a["task_type"] == "asr" and a["task_type_label"] == "语音识别"
-    assert a["metric_names"] == ["WER %", "CER %"]
-    assert a["base_metrics"] == [None, None]
-    assert [d["key"] for d in a["metric_defs"]] == ["wer", "cer"]
+    assert a["metric_names"] == ["WER %", "CER %", "RTF"]
+    assert a["base_metrics"] == [None, None, None]
+    assert [d["key"] for d in a["metric_defs"]] == ["wer", "cer", "rtf"]
     assert a["test_kind_options"] == [{"value": "", "label": "普通测试集"}]
 
 
@@ -436,7 +437,7 @@ def test_workspace_manifest_and_task_prompt_contract(client, h_admin1, app):
     # ASR 项目 manifest 契约
     a = create_project(client, h_admin1, name="识别契约项目", task="ASR 语音识别", tests=[])
     r = _create_goal_raw(client, h_admin1, {
-        "project_id": a["id"], "name": "识别目标", "target": [10, None],
+        "project_id": a["id"], "name": "识别目标", "target": [10, None, None],
         "conditions": [{"metric": "wer", "scope": "single", "tests": ["基准测试集"], "value": 12}],
         "tests": [["基准测试集", "/data/test"]], "concurrency": 1,
     })
