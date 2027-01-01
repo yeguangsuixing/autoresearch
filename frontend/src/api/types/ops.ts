@@ -272,3 +272,51 @@ export interface SystemDatabaseInfo {
   /** 当前连接的库名，如 orbit */
   database: string
 }
+
+/* ---------- 数据库运维（/ops/database/*） ---------- */
+
+export interface DbTableStat {
+  table: string
+  rows: number
+  bytes: number
+  pages: number
+  group: string
+}
+
+export interface DbTableGroup {
+  group: string
+  bytes: number
+  rows: number
+  tables: number
+}
+
+export interface DbStats {
+  dialect: string
+  database: string | null
+  file_size: number | null
+  file_size_mb: number | null
+  table_count: number
+  index_bytes: number
+  tables: DbTableStat[]
+  groups: DbTableGroup[]
+  total_table_bytes: number
+}
+
+export interface DbGrowth {
+  days: number
+  series: Record<string, Record<string, number>>
+}
+
+export interface DbCleanupResult {
+  dry_run: boolean
+  days: number
+  results: Record<string, number>
+  note: string
+}
+
+export interface DbVacuumResult {
+  ok: boolean
+  before_mb: number | null
+  after_mb: number | null
+  freed_mb: number | null
+}

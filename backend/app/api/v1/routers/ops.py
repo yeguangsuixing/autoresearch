@@ -256,3 +256,70 @@ def ops_gpu_hours(
         db, firm_id=firm_id, since=since_dt, until=until_dt, group_by=group_by,
         project_id=project_id, goal_id=goal_id, env_id=env_id,
     )
+
+
+# ---------- 数据库运维（/ops/database/*） ----------
+
+
+class DbCleanupBody(BaseModel):
+    days: int = 30
+    dry_run: bool = False
+
+
+@router.get("/ops/database/stats")
+def ops_database_stats(
+    user: User = Depends(get_current_user), db: Session = Depends(get_db)
+):
+    """数据库空间组成：总体大小、每表行数/占用、业务域聚合。"""
+    from app.services.db_admin import table_stats
+
+    ops.require_ops_admin(user)
+    return table_stats(db)
+
+
+@router.get("/ops/database/growth")
+def ops_database_growth(
+    days: int = 14,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """核心大表按天的行数增长（近 N 天）。"""
+    from app.services.db_admin import growth_trend
+
+    ops.require_ops_admin(user)
+    return growth_trend(db, days)
+
+
+@router.post("/ops/database/cleanup")
+def ops_database_cleanup(
+    body: DbCleanupBody,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """按保留策略清理历史数据（仅平台管理员）。dry_run=true 仅统计。"""
+    from app.services.db_admin import cleanup
+
+    ops.require_ops_admin(user)
+    return cleanup(db, user, days=body.days, dry_run=body.dry_run)
+
+
+@router.post("/ops/database/vacuum")
+def ops_database_vacuum(
+    user: User = Depends(get_current_user), db: Session = Depends(get_db)
+):
+    """SQLite VACUUM 回收空闲页（仅平台管理员）。"""
+    from app.services.db_admin import vacuum
+
+    ops.require_ops_admin(user)
+    return vacuum(db, user)
+
+
+@router.get("/ops/database/tables")
+def ops_database_tables(
+    user: User = Depends(get_current_user), db: Session = Depends(get_db)
+):
+    """逐表行数/占用（含 Schema 字段名供前端下钻）。"""
+    from app.services.db_admin import table_stats
+
+    ops.require_ops_admin(user)
+    return table_stats(db)

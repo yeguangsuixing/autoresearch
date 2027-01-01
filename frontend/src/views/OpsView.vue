@@ -659,11 +659,133 @@
         </section>
       </template>
     </template>
+
+    <!-- 数据库管理 -->
+    <template v-if="tab === 'database'">
+        <p v-if="dbError" class="failure-box" role="alert" data-testid="db-error">{{ dbError }}</p>
+
+        <!-- 概览卡片 -->
+        <section class="panel">
+          <div class="between">
+            <h2 style="margin: 0">数据库空间概览</h2>
+            <div class="row" style="gap: 8px">
+              <button class="small" data-testid="db-refresh" :disabled="dbLoading" @click="loadDbTab">刷新</button>
+            </div>
+          </div>
+          <div class="ops-stats db-cards" style="margin-top: 10px">
+            <div class="card stat-card" data-testid="db-size-card">
+              <b class="db-stat-num">{{ dbStats?.file_size_mb ?? '—' }}</b>
+              <small class="muted">库文件大小（MB）</small>
+            </div>
+            <div class="card stat-card">
+              <b class="db-stat-num">{{ dbStats?.table_count ?? '—' }}</b>
+              <small class="muted">表数量</small>
+            </div>
+            <div class="card stat-card">
+              <b class="db-stat-num">{{ mb(dbStats?.index_bytes) }}</b>
+              <small class="muted">索引占用（MB）</small>
+            </div>
+            <div class="card stat-card">
+              <b class="db-stat-num">{{ mb(freeBytes) }}</b>
+              <small class="muted">空闲页/碎片（MB）</small>
+            </div>
+            <div class="card stat-card">
+              <b class="db-stat-num">{{ dbStats?.database || '—' }}</b>
+              <small class="muted">{{ dbStats?.dialect }} 数据库</small>
+            </div>
+          </div>
+        </section>
+
+        <!-- 饼图（业务域占比） + 柱状图（Top 表占用） -->
+        <section class="panel" style="margin-top: 12px">
+          <div class="db-chart-row">
+            <div class="db-chart">
+              <h3 class="ops-h3" style="margin-top: 0">空间占比（按业务域）</h3>
+              <div ref="dbPieEl" class="db-chart-box" data-testid="db-pie"></div>
+            </div>
+            <div class="db-chart">
+              <h3 class="ops-h3" style="margin-top: 0">Top 表占用（MB）</h3>
+              <div ref="dbBarEl" class="db-chart-box" data-testid="db-bar"></div>
+            </div>
+          </div>
+        </section>
+
+        <!-- 表明细 -->
+        <section class="panel" style="margin-top: 12px">
+          <div class="between">
+            <h3 class="ops-h3" style="margin: 0">表明细（Top 30，按占用排序）</h3>
+            <span class="tag gray">共 {{ dbStats?.table_count ?? 0 }} 张表</span>
+          </div>
+          <div class="scroll" style="margin-top: 8px">
+            <table data-testid="db-tables">
+              <thead><tr><th>表名</th><th>业务域</th><th>行数</th><th>占用</th><th>占比</th></tr></thead>
+              <tbody>
+                <tr v-for="t in dbStats?.tables || []" :key="t.table" :data-testid="'db-table-' + t.table">
+                  <td><code class="code-inline">{{ t.table }}</code></td>
+                  <td><span class="tag gray">{{ t.group }}</span></td>
+                  <td>{{ t.rows.toLocaleString() }}</td>
+                  <td>{{ mb(t.bytes) }} MB</td>
+                  <td>{{ pctOf(t.bytes) }}</td>
+                </tr>
+                <tr v-if="!dbStats?.tables?.length"><td colspan="5" class="muted">暂无数据</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        <!-- 增长趋势 -->
+        <section class="panel" style="margin-top: 12px">
+          <div class="between">
+            <h3 class="ops-h3" style="margin: 0">增长趋势（核心大表按天新增行数）</h3>
+            <div class="row" style="gap: 6px">
+              <select v-model.number="dbTrendDays" data-testid="db-trend-days" style="padding: 3px 6px" @change="loadDbGrowth">
+                <option :value="7">近 7 天</option>
+                <option :value="14">近 14 天</option>
+                <option :value="30">近 30 天</option>
+              </select>
+              <span class="tag gray">{{ growthTotalText }}</span>
+            </div>
+          </div>
+          <div ref="dbTrendEl" class="db-chart-box" style="margin-top: 8px" data-testid="db-trend"></div>
+        </section>
+
+        <!-- 清理与回收 -->
+        <section class="panel" style="margin-top: 12px">
+          <div class="between">
+            <h3 class="ops-h3" style="margin: 0">历史数据清理与空间回收</h3>
+            <span class="tag gray">仅平台管理员</span>
+          </div>
+          <p class="muted" style="margin: 8px 0">
+            清理规则：仅删除「终态且早于保留窗口」的数据（已完成实验明细及其知识条目 / 检查点记录、已读旧通知、
+            旧运维事件与存储采样）；保留每个目标的当前最佳实验与父本引用。清理后执行 VACUUM 才能实际回收磁盘空间。
+          </p>
+          <div class="row ops-actions" style="gap: 8px">
+            <label>保留天数
+              <input v-model.number="dbKeepDays" type="number" min="1" max="3650" data-testid="db-keep-days" style="width: 90px" />
+            </label>
+            <button class="small" data-testid="db-cleanup-dry" :disabled="dbCleaning" @click="cleanupDb(true)">预演（只统计）</button>
+            <button class="danger small" data-testid="db-cleanup-run" :disabled="dbCleaning" @click="cleanupDb(false)">执行清理</button>
+            <span style="width: 12px"></span>
+            <button class="small" data-testid="db-vacuum" :disabled="dbVacuuming" @click="vacuumDb">VACUUM 回收空间</button>
+          </div>
+
+          <p v-if="dbCleanupResult" class="db-result" data-testid="db-cleanup-result">
+            <b>{{ dbCleanupResult.dry_run ? '预演结果（未实际删除）' : '清理完成' }}</b>
+            <template v-for="(cnt, table) in dbCleanupResult.results" :key="table">
+              · {{ table }} 删 {{ (cnt as number).toLocaleString() }} 行
+            </template>
+          </p>
+          <p v-if="dbVacuumResult" class="db-result" data-testid="db-vacuum-result">
+            <b>VACUUM 完成</b>：{{ dbVacuumResult.before_mb }} MB → {{ dbVacuumResult.after_mb }} MB，
+            回收 {{ dbVacuumResult.freed_mb }} MB
+          </p>
+        </section>
+    </template>
   </div>
 </template>
 
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus/es/components/message/index'
 import { ElMessageBox } from 'element-plus/es/components/message-box/index'
 import {
@@ -681,6 +803,10 @@ import {
 } from '../api/client'
 import type {
   AdminAuditLog,
+  DbCleanupResult,
+  DbGrowth,
+  DbStats,
+  DbVacuumResult,
   EnvGpuUsage,
   GpuHoursResult,
   OpsCategory,
@@ -695,8 +821,16 @@ import type {
 } from '../api/types'
 import { errText } from '../utils/format'
 import { usePolling } from '../utils/usePolling'
+import * as echarts from 'echarts/core'
+import { BarChart } from 'echarts/charts'
+import { PieChart } from 'echarts/charts'
+import { GridComponent } from 'echarts/components'
+import { TooltipComponent, LegendComponent } from 'echarts/components'
+import { CanvasRenderer } from 'echarts/renderers'
 
-type OpsTab = 'background' | 'overview' | 'audit' | 'search' | 'usage' | 'gpu'
+echarts.use([BarChart, PieChart, GridComponent, TooltipComponent, LegendComponent, CanvasRenderer])
+
+type OpsTab = 'background' | 'overview' | 'audit' | 'search' | 'usage' | 'gpu' | 'database'
 
 const PAGE_SIZE = 50
 const AUTO_REFRESH_MS = 15000
@@ -708,6 +842,7 @@ const tabs: Array<{ key: OpsTab; label: string }> = [
   { key: 'search', label: '网络搜索' },
   { key: 'usage', label: '用量与成本' },
   { key: 'gpu', label: 'GPU 统计' },
+  { key: 'database', label: '数据库' },
 ]
 
 const tab = ref<OpsTab>('background')
@@ -726,6 +861,7 @@ function reloadActive() {
   else if (tab.value === 'audit') void loadAudit()
   else if (tab.value === 'usage') void loadUsage()
   else if (tab.value === 'gpu') void loadGpuTab()
+  else if (tab.value === 'database') void loadDbTab()
   else loadSearchTab()
 }
 
@@ -1467,12 +1603,210 @@ function opsSiteOwner(site: OpsIntranetSite): string {
   const parts = [String(site.owner_name ?? '').trim(), String(site.owner_email ?? '').trim()].filter(Boolean)
   return parts.length ? parts.join(' / ') : '—'
 }
+
+/* ---------- 数据库运维 ---------- */
+
+const dbStats = ref<DbStats | null>(null)
+const dbGrowth = ref<DbGrowth | null>(null)
+const dbTrendDays = ref(14)
+const dbError = ref('')
+const dbLoading = ref(false)
+const dbCleaning = ref(false)
+const dbVacuuming = ref(false)
+const dbKeepDays = ref(30)
+const dbCleanupResult = ref<DbCleanupResult | null>(null)
+const dbVacuumResult = ref<DbVacuumResult | null>(null)
+
+const dbPieEl = ref<HTMLElement | null>(null)
+const dbBarEl = ref<HTMLElement | null>(null)
+const dbTrendEl = ref<HTMLElement | null>(null)
+let dbPieChart: echarts.ECharts | null = null
+let dbBarChart: echarts.ECharts | null = null
+let dbTrendChart: echarts.ECharts | null = null
+
+const freeBytes = computed(() => {
+  const s = dbStats.value
+  if (!s || s.file_size == null) return 0
+  return Math.max(0, s.file_size - s.total_table_bytes - (s.index_bytes || 0))
+})
+
+function mb(bytes: number | null | undefined): string {
+  if (bytes === null || bytes === undefined) return '—'
+  return (bytes / 1024 / 1024).toFixed(2)
+}
+
+function pctOf(bytes: number): string {
+  const total = dbStats.value?.file_size || dbStats.value?.total_table_bytes || 0
+  if (!total) return '—'
+  return `${((bytes / total) * 100).toFixed(1)}%`
+}
+
+const growthTotalText = computed(() => {
+  const s = dbGrowth.value?.series
+  if (!s) return ''
+  const sum = (m?: Record<string, number>) => Object.values(m || {}).reduce((a, b) => a + b, 0)
+  return `新增：实验 ${sum(s.experiments).toLocaleString()} · 运维事件 ${sum(s.ops_events).toLocaleString()} · 通知 ${sum(s.user_notifications).toLocaleString()}`
+})
+
+async function loadDbTab() {
+  dbError.value = ''
+  dbLoading.value = true
+  try {
+    const [stats, growth] = await Promise.all([
+      api.get<DbStats>('/ops/database/stats'),
+      api.get<DbGrowth>(`/ops/database/growth?days=${dbTrendDays.value}`),
+    ])
+    dbStats.value = stats
+    dbGrowth.value = growth
+    await nextTick()
+    renderDbCharts()
+  } catch (e) {
+    dbError.value = friendlyError(e)
+  } finally {
+    dbLoading.value = false
+  }
+}
+
+async function loadDbGrowth() {
+  try {
+    dbGrowth.value = await api.get<DbGrowth>(`/ops/database/growth?days=${dbTrendDays.value}`)
+    await nextTick()
+    renderDbTrend()
+  } catch (e) {
+    dbError.value = friendlyError(e)
+  }
+}
+
+function renderDbCharts() {
+  if (!dbStats.value) return
+  // 饼图：按业务域
+  if (dbPieEl.value) {
+    if (!dbPieChart) dbPieChart = echarts.init(dbPieEl.value)
+    const data = (dbStats.value.groups || [])
+      .filter((g) => g.bytes > 0)
+      .map((g) => ({ name: g.group, value: +(g.bytes / 1024 / 1024).toFixed(2) }))
+    dbPieChart.setOption(
+      {
+        tooltip: { trigger: 'item', formatter: (p: any) => `${p.name}<br/>${p.value} MB (${p.percent}%)` },
+        legend: { orient: 'vertical', right: 0, top: 'middle', textStyle: { fontSize: 11 } },
+        series: [{
+          type: 'pie', radius: ['42%', '70%'], center: ['38%', '50%'],
+          avoidLabelOverlap: true, label: { show: false },
+          data,
+        }],
+      },
+      true,
+    )
+  }
+  // 柱状图：Top 表占用
+  if (dbBarEl.value) {
+    if (!dbBarChart) dbBarChart = echarts.init(dbBarEl.value)
+    const top = (dbStats.value.tables || []).slice(0, 10)
+    dbBarChart.setOption(
+      {
+        tooltip: { trigger: 'axis', formatter: (ps: any) => `${ps[0].name}<br/>${ps[0].value} MB` },
+        grid: { left: 90, right: 16, top: 10, bottom: 10 },
+        xAxis: { type: 'value', axisLabel: { fontSize: 10 } },
+        yAxis: {
+          type: 'category', inverse: true,
+          data: top.map((t) => t.table),
+          axisLabel: { fontSize: 10, width: 84, overflow: 'truncate' },
+        },
+        series: [{
+          type: 'bar',
+          data: top.map((t) => +(t.bytes / 1024 / 1024).toFixed(2)),
+          itemStyle: { color: '#3b82f6' },
+          barMaxWidth: 18,
+        }],
+      },
+      true,
+    )
+  }
+  renderDbTrend()
+}
+
+function renderDbTrend() {
+  if (!dbTrendEl.value || !dbGrowth.value) return
+  if (!dbTrendChart) dbTrendChart = echarts.init(dbTrendEl.value)
+  const s = dbGrowth.value.series || {}
+  const labels = Array.from(new Set([
+    ...Object.keys(s.experiments || {}),
+    ...Object.keys(s.ops_events || {}),
+    ...Object.keys(s.user_notifications || {}),
+  ])).sort()
+  const series = [
+    { name: '实验完成', data: labels.map((d) => (s.experiments || {})[d] || 0), type: 'bar' },
+    { name: '运维事件', data: labels.map((d) => (s.ops_events || {})[d] || 0), type: 'bar' },
+    { name: '站内通知', data: labels.map((d) => (s.user_notifications || {})[d] || 0), type: 'bar' },
+  ]
+  dbTrendChart.setOption(
+    {
+      tooltip: { trigger: 'axis' },
+      legend: { top: 0, textStyle: { fontSize: 11 } },
+      grid: { left: 54, right: 16, top: 28, bottom: 24 },
+      xAxis: { type: 'category', data: labels, axisLabel: { fontSize: 10 } },
+      yAxis: { type: 'value', axisLabel: { fontSize: 10 } },
+      series: series.map((x, i) => ({ ...x, itemStyle: { color: ['#3b82f6', '#f59e0b', '#10b981'][i] }, barMaxWidth: 16 })),
+    },
+    true,
+  )
+}
+
+async function cleanupDb(dryRun: boolean) {
+  if (dbCleaning.value) return
+  if (!dryRun) {
+    const ok = await ElMessageBox.confirm(
+      `将按「保留 ${dbKeepDays.value} 天」删除已完成的实验明细、已读通知、旧运维事件等历史数据（保留当前最佳与父本引用），是否继续？`,
+      '确认清理数据库',
+      { type: 'warning', confirmButtonText: '执行清理', cancelButtonText: '取消' },
+    ).catch(() => null)
+    if (!ok) return
+  }
+  dbCleaning.value = true
+  dbError.value = ''
+  try {
+    dbCleanupResult.value = await api.post<DbCleanupResult>('/ops/database/cleanup', {
+      days: dbKeepDays.value, dry_run: dryRun,
+    })
+    ElMessage.success(dryRun ? '预演完成' : '清理完成，建议执行 VACUUM 回收空间')
+    if (!dryRun) await loadDbTab()
+  } catch (e) {
+    dbError.value = friendlyError(e)
+  } finally {
+    dbCleaning.value = false
+  }
+}
+
+async function vacuumDb() {
+  if (dbVacuuming.value) return
+  const ok = await ElMessageBox.confirm(
+    'VACUUM 会重建数据库文件并独占写入，期间其他操作会短暂阻塞。确定执行吗？',
+    '确认 VACUUM',
+    { type: 'warning', confirmButtonText: '执行 VACUUM', cancelButtonText: '取消' },
+  ).catch(() => null)
+  if (!ok) return
+  dbVacuuming.value = true
+  dbError.value = ''
+  try {
+    dbVacuumResult.value = await api.post<DbVacuumResult>('/ops/database/vacuum', {})
+    ElMessage.success(`VACUUM 完成，回收 ${dbVacuumResult.value.freed_mb ?? 0} MB`)
+    await loadDbTab()
+  } catch (e) {
+    dbError.value = friendlyError(e)
+  } finally {
+    dbVacuuming.value = false
+  }
+}
+
 onMounted(() => {
   void loadEvents()
 })
 
 onBeforeUnmount(() => {
   autoPoll.stop()
+  dbPieChart?.dispose(); dbPieChart = null
+  dbBarChart?.dispose(); dbBarChart = null
+  dbTrendChart?.dispose(); dbTrendChart = null
 })
 </script>
 
